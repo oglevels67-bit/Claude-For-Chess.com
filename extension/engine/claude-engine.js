@@ -2789,8 +2789,10 @@
           stopFlag = false;
           deadline = deadline2;
           checkMask = budget <= 0.20 ? 1023 : 2047;
-          const maxD2 = Math.max(2, finalDepth - 1);
-          for (let d = 2; d <= maxD2; d++) {
+          const isShallowElo = opts.maxDepth != null && opts.maxDepth <= 2;
+          const minD2 = isShallowElo ? 1 : 2;
+          const maxD2 = isShallowElo ? Math.max(1, Math.min(opts.maxDepth, finalDepth)) : Math.max(2, finalDepth - 1);
+          for (let d = minD2; d <= maxD2; d++) {
             const t = rootMulti(others, d, K2);
             if (!t) break;
             top2 = t;

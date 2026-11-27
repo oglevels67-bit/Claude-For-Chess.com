@@ -66,12 +66,82 @@
 
   const ELO_SKILL_ORDER = ["Full", "Expert", "Advanced", "Intermediate", "Casual", "Beginner"];
   const ELO_SKILL_PROFILES = {
-    Full:         { label: "FULL",         minimumLoss: 0, maximumLoss: 0,   estimated: "maximum" },
-    Expert:       { label: "EXPERT",       minimumLoss: 0, maximumLoss: 18,  estimated: "2200+",    qualitySafe: true },
-    Advanced:     { label: "ADVANCED",     minimumLoss: 0, maximumLoss: 35,  estimated: "1800-ish", qualitySafe: true },
-    Intermediate: { label: "INTERMEDIATE", minimumLoss: 0, maximumLoss: 90,  estimated: "1400-ish" },
-    Casual:       { label: "CASUAL",       minimumLoss: 0, maximumLoss: 180, estimated: "1000-ish" },
-    Beginner:     { label: "BEGINNER",     minimumLoss: 0, maximumLoss: 320, estimated: "600-ish" },
+    Full: {
+      label: "FULL",
+      minimumLoss: 0,
+      maximumLoss: 0,
+      maxAllowedLoss: 0,
+      estimated: "maximum",
+      poolSize: TOP_MOVE_COUNT,
+      bookMaxPly: 99,
+    },
+    Expert: {
+      label: "EXPERT",
+      minimumLoss: 0,
+      maximumLoss: 28,
+      maxAllowedLoss: 48,
+      estimated: "2200+",
+      qualitySafe: true,
+      poolSize: 8,
+      bookMaxPly: 10,
+      maxDepthCap: null,
+      qchecks: true,
+      singular: true,
+      appealWeight: 0.25,
+    },
+    Advanced: {
+      label: "ADVANCED",
+      minimumLoss: 16,
+      maximumLoss: 75,
+      maxAllowedLoss: 130,
+      estimated: "1800-ish",
+      qualitySafe: true,
+      poolSize: 16,
+      bookMaxPly: 6,
+      maxDepthCap: 5,
+      qchecks: true,
+      singular: true,
+      appealWeight: 0.25,
+    },
+    Intermediate: {
+      label: "INTERMEDIATE",
+      minimumLoss: 45,
+      maximumLoss: 150,
+      maxAllowedLoss: 230,
+      estimated: "1400-ish",
+      poolSize: 24,
+      bookMaxPly: 4,
+      maxDepthCap: 3,
+      qchecks: true,
+      singular: false,
+      appealWeight: 0.30,
+    },
+    Casual: {
+      label: "CASUAL",
+      minimumLoss: 95,
+      maximumLoss: 255,
+      maxAllowedLoss: 380,
+      estimated: "1000-ish",
+      poolSize: 32,
+      bookMaxPly: 2,
+      maxDepthCap: 2,
+      qchecks: false,
+      singular: false,
+      appealWeight: 0.35,
+    },
+    Beginner: {
+      label: "BEGINNER",
+      minimumLoss: 150,
+      maximumLoss: 420,
+      maxAllowedLoss: 580,
+      estimated: "600-ish",
+      poolSize: 40,
+      bookMaxPly: 0,
+      maxDepthCap: 1,
+      qchecks: false,
+      singular: false,
+      appealWeight: 0.40,
+    },
   };
 
   const FEN_CHAR_MAP = {
@@ -750,6 +820,63 @@
     return hash;
   }
 
+  function humanMoveAppeal(board, selectedSide, cand, eloSkill, meta, ply) {
+    if (!board || !cand || !cand.move) return 0;
+    const m = cand.move;
+    const p = m.piece;
+    const nextBoard = m._nextBoard || applyMoveObj(board, m);
+    const enemy = opposite(selectedSide);
+    let appeal = 0;
+
+    const givesChk = isKingInCheck(nextBoard, enemy);
+    if (givesChk) {
+      appeal += eloSkill === "Beginner" ? 75 : (eloSkill === "Casual" ? 50 : 24);
+    }
+    if (m.castle) {
+      appeal += eloSkill === "Beginner" ? 28 : 42;
+    }
+    if (m.capture) {
+      const capVal = PIECE_VALUES[m.capture.kind] || 100;
+      const attVal = PIECE_VALUES[p.kind] || 100;
+      if (capVal >= attVal) {
+        appeal += eloSkill === "Beginner" ? 55 : 35;
+      } else if (eloSkill === "Beginner" || eloSkill === "Casual") {
+        // Lower-rated players are tempted by captures/trades even when equal or questionable
+        appeal += 22;
+      }
+    }
+
+    const homeRank = selectedSide === "white" ? 1 : 8;
+    const pawnHomeRank = selectedSide === "white" ? 2 : 7;
+    const isOpening = (typeof ply === "number" ? ply : 12) <= 16;
+
+    if (p.kind === "knight" || p.kind === "bishop") {
+      if (m.fromRank === homeRank && m.toRank !== homeRank) {
+        // Natural minor piece development toward center files c..f
+        const centerDist = Math.abs(m.toFile - 4.5);
+        appeal += (eloSkill === "Beginner" ? 28 : 38) - centerDist * 4;
+      } else if ((m.toRank === homeRank) && !m.capture) {
+        // Humans often dislike subtle retreating moves
+        appeal -= (eloSkill === "Beginner" || eloSkill === "Casual") ? 35 : 14;
+      }
+    } else if (p.kind === "pawn") {
+      const isCenterFile = m.toFile === 4 || m.toFile === 5;
+      if (m.fromRank === pawnHomeRank && isCenterFile) {
+        appeal += eloSkill === "Beginner" ? 40 : 32;
+      } else if (isOpening && (m.fromFile === 1 || m.fromFile === 8 || m.fromFile === 7)) {
+        // Beginners often push flank pawns (a3/h3/h6/a6) early; stronger players avoid wasting tempo
+        appeal += eloSkill === "Beginner" ? 36 : (eloSkill === "Casual" ? 12 : -22);
+      }
+    } else if (p.kind === "queen") {
+      if (isOpening && m.fromRank === homeRank && !m.capture) {
+        // Early Queen sorties are common at Beginner/Casual, discouraged at Advanced+
+        appeal += eloSkill === "Beginner" ? 26 : (eloSkill === "Casual" ? 8 : -28);
+      }
+    }
+
+    return appeal;
+  }
+
   function applyEloSkill(board, selectedSide, candidates, eloSkill, meta) {
     if (!eloSkill || eloSkill === "Full" || !candidates || candidates.length <= 1) {
       return candidates;
@@ -780,33 +907,69 @@
 
     const fullStrengthBest = pool[0];
     const bestRelative = relativeCandidateScore(fullStrengthBest, selectedSide);
-    if (Math.abs(bestRelative) >= MATE_SCORE - 500) return pool;
+    const isMateIn1 = bestRelative >= MATE_SCORE - 2;
+    if (Math.abs(bestRelative) >= MATE_SCORE - 500) {
+      // Stronger tiers always convert forced mates; Casual/Beginner only reliably convert obvious Mate-in-1 (most of the time)
+      if (eloSkill !== "Casual" && eloSkill !== "Beginner") return pool;
+      if (isMateIn1) {
+        const mateSeed = hashText(`${boardHash(board, selectedSide)}:m1:${eloSkill}`);
+        if (eloSkill === "Casual" || (mateSeed % 100) < 75) return pool;
+      }
+    }
 
+    const ply = meta && typeof meta.ply === "number" ? meta.ply : ((meta && typeof meta.fullmove === "number") ? (meta.fullmove - 1) * 2 : 10);
     const minLoss = Number(profile.minimumLoss) || 0;
     const maxLoss = Number(profile.maximumLoss) || 0;
+    const maxAllowedLoss = Number(profile.maxAllowedLoss) || maxLoss;
+    const appealWeight = Number(profile.appealWeight) || 0.5;
+
     const metaKey = meta ? `${meta.castling ? "C" : ""}:${meta.enPassant || "-"}` : "";
     const seed = hashText(`${boardHash(board, selectedSide)}:${metaKey}:${selectedSide}:${eloSkill}`);
-    let targetLoss = minLoss + (maxLoss > minLoss ? (seed % (maxLoss - minLoss + 1)) : 0);
-    if (profile.qualitySafe && targetLoss > maxLoss * 0.55) {
-      targetLoss = Math.floor(maxLoss * 0.55);
+    const phaseRoll = seed % 100;
+
+    // Human consistency varies by move: some moves are accurate (recaptures/obvious), others drift by tier band
+    let targetLoss;
+    if (eloSkill === "Expert") {
+      targetLoss = phaseRoll < 55 ? 0 : Math.min(maxLoss, 8 + (seed % 21));
+    } else if (eloSkill === "Advanced") {
+      targetLoss = phaseRoll < 35 ? Math.min(18, seed % 19) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
+    } else if (eloSkill === "Intermediate") {
+      targetLoss = phaseRoll < 22 ? Math.min(28, seed % 29) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
+    } else if (eloSkill === "Casual") {
+      targetLoss = phaseRoll < 14 ? Math.min(45, seed % 46) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
+    } else {
+      // Beginner (~600): occasionally finds a solid developing move, frequently lands in 150..420cp inaccuracy/mistake range
+      targetLoss = phaseRoll < 10 ? Math.min(80, seed % 81) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
     }
 
     let chosen = fullStrengthBest;
-    let chosenDist = Infinity;
+    let chosenObj = Infinity;
 
     for (const c of pool) {
       const rel = relativeCandidateScore(c, selectedSide);
       const loss = Math.max(0, bestRelative - rel);
       const pen = Number(c.safetyPenalty) || 0;
-      const severe = c.safetyWarning != null || pen >= 220;
+      const severeQueenHang = c.safetyWarning === "queen exposed after the opponent's best reply" || pen >= 520;
+      const severeOtherHang = c.safetyWarning != null || pen >= 220;
       const mateLoss = c.verificationMateLoss === true || rel <= (-MATE_SCORE + 500);
-      const majorDrop = loss >= Math.max(120, maxLoss * 2);
 
-      if (!mateLoss && !severe && !majorDrop && loss <= maxLoss) {
-        const dist = Math.abs(loss - targetLoss);
-        if (dist < chosenDist || (dist === chosenDist && moveKey(c.move) < moveKey(chosen.move))) {
+      // Even Beginners try not to walk directly into forced checkmate or hand away a free Queen on most moves
+      if (mateLoss) continue;
+      if (eloSkill !== "Beginner" && severeQueenHang) continue;
+      if (eloSkill === "Beginner" && severeQueenHang && (seed % 100) < 72) continue;
+      if ((eloSkill === "Expert" || eloSkill === "Advanced" || eloSkill === "Intermediate") && severeOtherHang) continue;
+      if (eloSkill === "Casual" && severeOtherHang && (seed % 100) < 60) continue;
+
+      if (loss <= maxAllowedLoss) {
+        const appeal = humanMoveAppeal(board, selectedSide, c, eloSkill, meta, ply);
+        const maxApp = Math.max(8, Math.round(targetLoss * 0.35));
+        const boundedAppeal = clamp(appeal * appealWeight, -16, maxApp);
+        const moveJitter = (hashText(`${moveKey(c.move)}:${seed}`) % 15) - 7;
+        // Minimize distance to targetLoss with bounded human-appeal preference so rating target isn't bypassed
+        const obj = Math.abs(loss - targetLoss) - boundedAppeal + moveJitter;
+        if (obj < chosenObj || (obj === chosenObj && moveKey(c.move) < moveKey(chosen.move))) {
           chosen = c;
-          chosenDist = dist;
+          chosenObj = obj;
         }
       }
     }
@@ -1018,6 +1181,123 @@
     },
   };
 
+  // Exact actual-move ECO opening prefixes (strictly ordered; defining ply must have been played)
+  const ACTUAL_OPENING_TABLE = [
+    // Caro-Kann family (never mislabel pre-Ng5 positions as Alien Gambit)
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7"], name: "Caro-Kann: Alien Gambit (Nxf7)" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5e6"], name: "Caro-Kann: Martian Gambit (Ne6)" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "e7e6"], name: "Caro-Kann: Alien Gambit Declined" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5"], name: "Caro-Kann: Alien Gambit" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4f6"], name: "Caro-Kann: Tartakower Variation" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6"], name: "Caro-Kann: Nimzowitsch-Larsen Line" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "c8f5"], name: "Caro-Kann: Classical Variation" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "b8d7"], name: "Caro-Kann: Karpov Variation" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4"], name: "Caro-Kann Defense: Main Line" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4"], name: "Caro-Kann Defense: Main Line" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3"], name: "Caro-Kann Defense" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "e4e5", "c8f5"], name: "Caro-Kann: Advance Variation" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "e4e5"], name: "Caro-Kann: Advance Variation" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5"], name: "Caro-Kann: Exchange Variation" },
+    { moves: ["e2e4", "c7c6", "b1c3", "d7d5", "g1f3"], name: "Caro-Kann: Two Knights Attack" },
+    { moves: ["e2e4", "c7c6", "g1f3", "d7d5", "b1c3"], name: "Caro-Kann: Two Knights Attack" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5"], name: "Caro-Kann Defense" },
+    { moves: ["e2e4", "c7c6"], name: "Caro-Kann Defense" },
+
+    // Italian / Fried Liver / Traxler / Evans
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "b2b4", "c5b4"], name: "Italian: Evans Gambit Accepted" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "b2b4"], name: "Italian: Evans Gambit" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "d2d4"], name: "Italian Game: Giuoco Piano" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "d2d3"], name: "Italian Game: Giuoco Pianissimo" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5"], name: "Italian Game: Giuoco Piano" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5", "f8c5"], name: "Italian: Traxler Counterattack" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5", "d7d5", "e4d5", "f6d5", "g5f7"], name: "Italian: Two Knights, Fried Liver Attack" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5", "d7d5", "e4d5", "f6d5"], name: "Italian: Two Knights, Fried Liver Line" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5"], name: "Italian: Two Knights, Knight Attack" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6"], name: "Italian Game: Two Knights Defense" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"], name: "Italian Game" },
+
+    // Ruy Lopez
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "f8e7", "f1e1", "b7b5", "a4b3", "e8g8", "c2c3", "d7d5"], name: "Ruy Lopez: Marshall Attack" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "f6e4"], name: "Ruy Lopez: Open Variation" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "f8e7"], name: "Ruy Lopez: Closed Variation" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5c6"], name: "Ruy Lopez: Exchange Variation" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6"], name: "Ruy Lopez: Morphy Defense" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6", "d2d3"], name: "Ruy Lopez: Anti-Berlin" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6"], name: "Ruy Lopez: Berlin Defense" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"], name: "Ruy Lopez" },
+
+    // Scotch / Four Knights / Petrov / Vienna / King's Gambit / Center Game
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "b1c3", "g8f6", "f3e5"], name: "Four Knights: Halloween Gambit" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "b1c3", "g8f6"], name: "Four Knights Game" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "d2d4", "e5d4", "f3d4"], name: "Scotch Game" },
+    { moves: ["e2e4", "e7e5", "g1f3", "b8c6", "d2d4"], name: "Scotch Game" },
+    { moves: ["e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "b8c6"], name: "Petrov: Stafford Gambit" },
+    { moves: ["e2e4", "e7e5", "g1f3", "g8f6"], name: "Petrov's Defense" },
+    { moves: ["e2e4", "e7e5", "b1c3", "g8f6", "f2f4"], name: "Vienna Gambit" },
+    { moves: ["e2e4", "e7e5", "b1c3"], name: "Vienna Game" },
+    { moves: ["e2e4", "e7e5", "f2f4", "e5f4", "g1f3", "g7g5"], name: "King's Gambit Accepted" },
+    { moves: ["e2e4", "e7e5", "f2f4"], name: "King's Gambit" },
+    { moves: ["e2e4", "e7e5", "d2d4", "e5d4", "c2c3", "d4c3", "f1c4"], name: "Center Game: Danish Gambit" },
+    { moves: ["e2e4", "e7e5", "d2d4"], name: "Center Game" },
+    { moves: ["e2e4", "e7e5", "g1f3"], name: "King's Knight Opening" },
+    { moves: ["e2e4", "e7e5"], name: "King's Pawn Game" },
+
+    // Sicilian Defense
+    { moves: ["e2e4", "c7c5", "d2d4", "c5d4", "c2c3"], name: "Sicilian: Smith-Morra Gambit" },
+    { moves: ["e2e4", "c7c5", "c2c3"], name: "Sicilian: Alapin Variation" },
+    { moves: ["e2e4", "c7c5", "g1f3", "b8c6", "f1b5"], name: "Sicilian: Rossolimo Attack" },
+    { moves: ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4", "g8f6", "b1c3", "a7a6"], name: "Sicilian: Najdorf Variation" },
+    { moves: ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4", "g8f6", "b1c3", "g7g6"], name: "Sicilian: Dragon Variation" },
+    { moves: ["e2e4", "c7c5", "g1f3", "b8c6", "d2d4", "c5d4", "f3d4", "g8f6", "b1c3", "e7e5"], name: "Sicilian: Sveshnikov Variation" },
+    { moves: ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4"], name: "Sicilian Defense: Open" },
+    { moves: ["e2e4", "c7c5", "g1f3", "b8c6", "d2d4", "c5d4", "f3d4"], name: "Sicilian Defense: Open" },
+    { moves: ["e2e4", "c7c5"], name: "Sicilian Defense" },
+
+    // French / Scandinavian / Pirc / Alekhine / Modern
+    { moves: ["e2e4", "e7e6", "d2d4", "d7d5", "b1c3", "f8b4"], name: "French: Winawer Variation" },
+    { moves: ["e2e4", "e7e6", "d2d4", "d7d5", "b1d2"], name: "French: Tarrasch Variation" },
+    { moves: ["e2e4", "e7e6", "d2d4", "d7d5", "e4e5"], name: "French: Advance Variation" },
+    { moves: ["e2e4", "e7e6", "d2d4", "d7d5"], name: "French Defense" },
+    { moves: ["e2e4", "e7e6"], name: "French Defense" },
+    { moves: ["e2e4", "d7d5", "e4d5", "d8d5"], name: "Scandinavian Defense" },
+    { moves: ["e2e4", "d7d5"], name: "Scandinavian Defense" },
+    { moves: ["e2e4", "d7d6", "d2d4", "g8f6", "b1c3", "g7g6"], name: "Pirc Defense" },
+    { moves: ["e2e4", "g8f6"], name: "Alekhine's Defense" },
+    { moves: ["e2e4", "g7g6"], name: "Modern Defense" },
+    { moves: ["e2e4"], name: "King's Pawn Opening" },
+
+    // Queen's Pawn openings
+    { moves: ["d2d4", "e7e5"], name: "Queen's Pawn: Englund Gambit" },
+    { moves: ["d2d4", "d7d5", "e2e4", "d5e4", "b1c3"], name: "Queen's Pawn: Blackmar-Diemer Gambit" },
+    { moves: ["d2d4", "d7d5", "c1f4"], name: "London System" },
+    { moves: ["d2d4", "d7d5", "g1f3", "g8f6", "c1f4"], name: "London System" },
+    { moves: ["d2d4", "g8f6", "c2c4", "e7e5"], name: "Budapest Gambit" },
+    { moves: ["d2d4", "g8f6", "c2c4", "c7c5", "d4d5", "b7b5"], name: "Benko Gambit" },
+    { moves: ["d2d4", "g8f6", "c2c4", "e7e6", "g2g3"], name: "Catalan Opening" },
+    { moves: ["d2d4", "g8f6", "c2c4", "e7e6", "b1c3", "f8b4"], name: "Nimzo-Indian Defense" },
+    { moves: ["d2d4", "g8f6", "c2c4", "g7g6", "b1c3", "d7d5"], name: "Grunfeld Defense" },
+    { moves: ["d2d4", "g8f6", "c2c4", "g7g6", "b1c3", "f8g7"], name: "King's Indian Defense" },
+    { moves: ["d2d4", "d7d5", "c2c4", "c7c6", "g1f3", "g8f6", "b1c3", "e7e6"], name: "Semi-Slav Defense" },
+    { moves: ["d2d4", "d7d5", "c2c4", "c7c6"], name: "Slav Defense" },
+    { moves: ["d2d4", "d7d5", "c2c4", "e7e6"], name: "Queen's Gambit Declined" },
+    { moves: ["d2d4", "d7d5", "c2c4", "d5c4"], name: "Queen's Gambit Accepted" },
+    { moves: ["d2d4", "d7d5", "c2c4"], name: "Queen's Gambit" },
+    { moves: ["d2d4", "f7f5"], name: "Dutch Defense" },
+    { moves: ["d2d4", "d7d5"], name: "Queen's Pawn Game" },
+    { moves: ["d2d4", "g8f6"], name: "Indian Defense" },
+    { moves: ["d2d4"], name: "Queen's Pawn Opening" },
+
+    // Flank openings
+    { moves: ["c2c4", "e7e5"], name: "English Opening: Reversed Sicilian" },
+    { moves: ["c2c4"], name: "English Opening" },
+    { moves: ["g1f3", "d7d5", "c2c4"], name: "Reti Opening" },
+    { moves: ["g1f3", "d7d5"], name: "Reti Opening" },
+    { moves: ["g1f3"], name: "Zukertort Opening" },
+    { moves: ["b2b3"], name: "Nimzowitsch-Larsen Attack" },
+    { moves: ["f2f4"], name: "Bird's Opening" },
+    { moves: ["b2b4"], name: "Polish (Orangutan) Opening" },
+  ];
+
   function pieceMatches(board, sq, color, kind) {
     const c = squareCoordinates(sq);
     if (!c) return false;
@@ -1025,17 +1305,85 @@
     return !!(p && p.color === color && p.kind === kind);
   }
 
-  function detectOpening(board, sideToMove, fen) {
+  function sanitizeBookOpeningName(name, board, cleanUcis) {
+    if (!name) return null;
+    const low = name.toLowerCase();
+    // Never label Alien/Martian Gambit unless the defining sacrifice/Ng5 move has actually been played
+    if (low.includes("alien gambit") || low.includes("martian gambit")) {
+      const hasNg5 = cleanUcis
+        ? cleanUcis.includes("e4g5")
+        : (pieceMatches(board, "g5", "white", "knight") || pieceMatches(board, "f7", "white", "knight") || pieceMatches(board, "e6", "white", "knight"));
+      if (!hasNg5) return "Caro-Kann Defense: Main Line";
+      if (low.includes("declined") && !pieceMatches(board, "e6", "black", "pawn")) {
+        return "Caro-Kann: Alien Gambit";
+      }
+      if (low.includes("martian") && !pieceMatches(board, "e6", "white", "knight")) {
+        return "Caro-Kann: Alien Gambit";
+      }
+    }
+    if (low.includes("fried liver")) {
+      const hasNxf7 = cleanUcis ? cleanUcis.includes("g5f7") : pieceMatches(board, "f7", "white", "knight");
+      if (!hasNxf7) return "Italian Game: Two Knights Defense";
+    }
+    if (low.includes("evans gambit") && !pieceMatches(board, "b4", "white", "pawn") && !pieceMatches(board, "b4", "black", "bishop")) {
+      return "Italian Game: Giuoco Piano";
+    }
+    if (low.includes("stafford gambit") && !pieceMatches(board, "c6", "black", "knight") && !pieceMatches(board, "c6", "black", "pawn")) {
+      return "Petrov's Defense";
+    }
+    return name;
+  }
+
+  function detectOpening(board, sideToMove, fen, ucis) {
     if (!board) return "Waiting for position";
+
+    const cleanUcis = Array.isArray(ucis)
+      ? ucis.map((u) => normalizeCastlingUci(null, null, String(u || "").toLowerCase()))
+      : null;
+
+    if (cleanUcis && cleanUcis.length === 0 && pieceHash(board) === pieceHash(fenToBoardState(STD_START_FEN).board)) {
+      return "Starting Position";
+    }
+
+    // 1) Exact played-move prefix match first (highest precision; unaffected by Elo/Style)
+    let matchedPrefixLen = 0;
+    let matchedPrefixName = null;
+    if (cleanUcis && cleanUcis.length > 0) {
+      for (const entry of ACTUAL_OPENING_TABLE) {
+        if (entry.moves.length > cleanUcis.length) continue;
+        let allMatch = true;
+        for (let i = 0; i < entry.moves.length; i++) {
+          if (cleanUcis[i] !== entry.moves[i]) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch && entry.moves.length > matchedPrefixLen) {
+          matchedPrefixLen = entry.moves.length;
+          matchedPrefixName = entry.name;
+        }
+      }
+    }
+
+    // Exact match through all played moves
+    if (cleanUcis && matchedPrefixName && matchedPrefixLen === cleanUcis.length) {
+      return matchedPrefixName;
+    }
+
+    // 2) Exact transposition-safe FEN lookup from BOOKNAMES (with premature-gambit guard)
     const C1 = getClaude1();
     if (C1 && !C1.isRunning() && fen) {
-      const bookName = C1.openingName(fen);
+      const bookName = sanitizeBookOpeningName(C1.openingName(fen), board, cleanUcis);
       if (bookName) return bookName;
     }
-    const bookRes = OpeningBook.findCandidates(board, sideToMove || "white", {});
-    if (bookRes && bookRes.candidates && bookRes.candidates[0]) {
-      return bookRes.candidates[0].opening;
+
+    // 3) If moves diverged from an established opening prefix (e.g. lower Elo deviated off theory),
+    // return the actual verified prefix opening if at least 2 plies matched, NEVER a future unplayed gambit
+    if (matchedPrefixName && matchedPrefixLen >= 2) {
+      return matchedPrefixName;
     }
+
+    // 4) Verified board-structure fallback when FEN was loaded without full move history
     if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "c5", "black", "pawn")) return "Sicilian Defense";
     if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e6", "black", "pawn")) return "French Defense";
     if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "c6", "black", "pawn")) return "Caro-Kann Defense";
@@ -1054,11 +1402,13 @@
     if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn") && pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "c6", "black", "knight") && pieceMatches(board, "d4", "white", "pawn")) return "Scotch Game";
     if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "f4", "white", "bishop")) return "London System";
     if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "c4", "white", "pawn") && pieceMatches(board, "f6", "black", "knight") && pieceMatches(board, "g6", "black", "pawn")) return "King's Indian Defense";
-    if (pieceMatches(board, "c4", "white", "pawn")) return "English Opening";
-    if (pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "d5", "black", "pawn")) return "Reti Opening";
+    if (pieceMatches(board, "c4", "white", "pawn") && !pieceMatches(board, "d4", "white", "pawn") && !pieceMatches(board, "e4", "white", "pawn")) return "English Opening";
+    if (pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "d5", "black", "pawn") && !pieceMatches(board, "d4", "white", "pawn")) return "Reti Opening";
     if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn")) return "King's Pawn Game";
     if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "d5", "black", "pawn")) return "Queen's Pawn Game";
-    return "Custom / Middlegame Position";
+    if (matchedPrefixName) return matchedPrefixName;
+    if (pieceHash(board) === pieceHash(fenToBoardState(STD_START_FEN).board)) return "Starting Position";
+    return "Unclassified";
   }
 
   // ============================================================================
@@ -1760,13 +2110,16 @@
     const myClock = typeof opts.myClock === "number" ? opts.myClock : null;
     const ply = typeof opts.ply === "number" ? opts.ply : 0;
 
+    const eloProfile = ELO_SKILL_PROFILES[eloSkill] || ELO_SKILL_PROFILES.Full;
+    const isFullElo = !eloSkill || eloSkill === "Full";
     const threats = opts.skipDiagnostics ? null : scanThreats(board, selectedSide, state);
-    const opening = detectOpening(board, selectedSide, fen);
+    const opening = detectOpening(board, selectedSide, fen, opts.ucis);
+    const allowBookForTier = opts.useBook !== false && (isFullElo || ply < (eloProfile.bookMaxPly || 0));
 
-    // 1) Check OpeningBook first (if on active side & enabled)
+    // 1) Check OpeningBook first (only when enabled and within Elo tier's opening knowledge)
     let rawCandidates = null;
     let info = null;
-    if (opts.useBook !== false) {
+    if (allowBookForTier) {
       const bookHit = OpeningBook.findCandidates(board, selectedSide, {
         style,
         allowGambitsAnyStyle,
@@ -1781,14 +2134,17 @@
       }
     }
 
-    // 2) Full Claude 6 Search if no safe book hit
+    // 2) Full Claude 6 Search (or calibrated human horizon search when eloSkill !== "Full")
     if (!rawCandidates) {
       const mode = ENGINE_MODES[modeName] || ENGINE_MODES.Blitz;
-      const lineCount = bestMoveOnly ? 1 : TOP_MOVE_COUNT;
+      const lineCount = isFullElo
+        ? (bestMoveOnly ? 1 : TOP_MOVE_COUNT)
+        : Math.max(bestMoveOnly ? 1 : TOP_MOVE_COUNT, eloProfile.poolSize || TOP_MOVE_COUNT);
       let hardLimit = mode.timeLimit;
       let softLimit = mode.softLimit;
       let effMinDepth = mode.minDepth;
-      let effEasyMinDepth = mode.easyMinDepth;
+      let effMaxDepth = isFullElo || !eloProfile.maxDepthCap ? mode.maxDepth : Math.min(mode.maxDepth, eloProfile.maxDepthCap);
+      let effEasyMinDepth = isFullElo ? mode.easyMinDepth : (eloProfile.maxDepthCap && eloProfile.maxDepthCap <= 4 ? 0 : mode.easyMinDepth);
       let multiPvBudget = null;
 
       if (typeof opts.timeLimitOverride === "number") {
@@ -1825,7 +2181,7 @@
         }
 
         if (lineCount > 1) {
-          if (myClock < 35 && eloSkill === "Full" && fairPlayMode === "Off" && !opts.requireMultiPV) {
+          if (myClock < 35 && isFullElo && fairPlayMode === "Off" && !opts.requireMultiPV) {
             multiPvBudget = 0;
           } else if (myClock < 35) {
             multiPvBudget = 0.035;
@@ -1837,23 +2193,29 @@
         }
       }
 
+      if (!isFullElo) {
+        effMinDepth = Math.min(effMinDepth, effMaxDepth);
+        const capBudget = Math.max(0.03, hardLimit * 0.48);
+        multiPvBudget = multiPvBudget != null ? Math.min(capBudget, Math.max(multiPvBudget, 0.08)) : Math.min(0.18, capBudget);
+      }
+
       const res = C1.search({
         fen,
         timeLimit: hardLimit,
         softLimit,
-        maxDepth: mode.maxDepth,
+        maxDepth: effMaxDepth,
         minDepth: effMinDepth,
         easyMinDepth: effEasyMinDepth,
         easyMargin: mode.easyMargin,
         easyReduce: mode.easyReduce,
-        qchecks: mode.qchecks,
-        singular: mode.singular,
+        qchecks: isFullElo ? mode.qchecks : (eloProfile.qchecks !== false && mode.qchecks),
+        singular: isFullElo ? mode.singular : (eloProfile.singular !== false && mode.singular),
         multiPV: lineCount,
         multiPvBudget,
         style,
-        useBook: opts.useBook !== false,
-        alienGambits: opts.alienGambits !== false,
-        allowGambitsAnyStyle,
+        useBook: allowBookForTier,
+        alienGambits: allowBookForTier && opts.alienGambits !== false,
+        allowGambitsAnyStyle: allowBookForTier && allowGambitsAnyStyle,
         cancel: opts.cancel || null,
         onProgress: opts.onProgress ? (snap) => {
           const partial = claudeLinesToCandidates(board, selectedSide, snap.lines, state);
@@ -1873,6 +2235,37 @@
       let parsed = [];
       if (res && res.lines && res.lines.length > 0) {
         parsed = claudeLinesToCandidates(board, selectedSide, res.lines, state);
+      }
+
+      // Ensure rich candidate pool for calibrated non-Full tiers so realistic human inaccuracies exist
+      const wantPool = !isFullElo ? (eloProfile.poolSize || 12) : 0;
+      if (!isFullElo && parsed.length < wantPool) {
+        const haveUcis = new Set(parsed.map((c) => c.uci));
+        const allLegal = generateLegalMoves(board, selectedSide, state);
+        for (const mv of allLegal) {
+          const u = moveToCoordinates(mv);
+          if (!haveUcis.has(u)) {
+            const nb = mv._nextBoard || applyMoveObj(board, mv);
+            const ev = C1 && !C1.isRunning()
+              ? C1.evaluate(boardToFen(nb, opposite(selectedSide), null), style)
+              : materialBalance(nb);
+            parsed.push({
+              move: mv,
+              uci: u,
+              display: moveToDisplay(mv),
+              san: moveToNotation(board, mv, allLegal),
+              reply: null,
+              replyUci: null,
+              replyDisplay: null,
+              replySan: null,
+              score: ev,
+              depth: 1,
+              line: [u],
+              provider: "Claude 6 Gemini Edition",
+            });
+            haveUcis.add(u);
+          }
+        }
       }
 
       // Tactical safety filter
@@ -1901,8 +2294,8 @@
         engine: "Claude 6 Gemini Edition",
         style,
         book: !!(res && res.book),
-        opening: (res && res.opening) || opening,
-        openingName: (res && res.opening) || opening,
+        opening,
+        openingName: opening,
         gambit: (res && res.gambit) || null,
         gambitPlayed: !!(res && res.gambitPlayed),
         safetyRejectedCount: safety.rejected.length,
@@ -1910,7 +2303,7 @@
     }
 
     // 3) Elo Skill shaping & FairPlay candidate variance + pacing calculation
-    let shaped = applyEloSkill(board, selectedSide, rawCandidates, eloSkill, state);
+    let shaped = applyEloSkill(board, selectedSide, rawCandidates, eloSkill, Object.assign({}, state, { ply }));
     shaped = FairPlay.applyMoveHumanization(board, selectedSide, shaped, info, opts.rngUnit, fairPlayMode, eloSkill);
     const fairPlayDelaySec = FairPlay.computeThinkDelay({
       mode: fairPlayMode,
@@ -1923,12 +2316,30 @@
 
     const finalList = bestMoveOnly ? shaped.slice(0, 1) : shaped.slice(0, TOP_MOVE_COUNT);
     const formatted = formatCandidatesForTransport(finalList, board, selectedSide, state);
+    const chosen = formatted[0] || null;
+
+    // Never force unplayed gambit/book labels if Elo or safety picked a different move
+    let activeGambit = null;
+    if (info && info.gambit && chosen) {
+      const gambitUci = normalizeCastlingUci(board, selectedSide, info.gambit.uci);
+      if (chosen.uci === gambitUci) {
+        activeGambit = { uci: gambitUci, name: info.gambit.name };
+      }
+    }
+    const chosenIsBook = !!(chosen && chosen.book);
+    if (!chosenIsBook && info) info.book = false;
+    if (info) {
+      info.gambit = activeGambit;
+      info.gambitPlayed = !!(activeGambit || (chosen && chosen.gambit));
+      info.opening = opening;
+      info.openingName = opening;
+    }
 
     let openingTag = null;
-    if (info && info.gambit) {
-      openingTag = { text: String(info.gambit.name).toUpperCase(), uci: normalizeCastlingUci(board, selectedSide, info.gambit.uci), warm: true };
-    } else if (info && info.opening && formatted[0]) {
-      openingTag = { text: String(info.opening).toUpperCase(), uci: formatted[0].uci, warm: false };
+    if (activeGambit) {
+      openingTag = { text: String(activeGambit.name).toUpperCase(), uci: activeGambit.uci, warm: true };
+    } else if (chosenIsBook && opening && opening !== "Unclassified" && opening !== "Starting Position" && chosen) {
+      openingTag = { text: String(opening).toUpperCase(), uci: chosen.uci, warm: false };
     }
 
     return {
@@ -1940,7 +2351,7 @@
         fairPlayDelaySec,
         fairPlayHumanized: FairPlay.lastHumanized,
         eloSkill,
-        opening: info.opening || opening,
+        opening,
         openingTag,
       }),
       threats,
@@ -2082,7 +2493,7 @@
     }
 
     let premove = null;
-    if (bestUci && covered >= 0.70 && bestVal >= 0.75 && stateP1) {
+    if (bestUci && covered >= 0.65 && bestVal >= 0.68 && stateP1) {
       const norm = normalizeCastlingUci(stateP1.board, selectedSide, bestUci);
       const ff = norm.charCodeAt(0) - 96;
       const fr = parseInt(norm[1], 10);

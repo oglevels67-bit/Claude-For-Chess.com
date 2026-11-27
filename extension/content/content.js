@@ -434,6 +434,9 @@
     };
 
     const started = Adapter.executeMove(execUci, snap, (ok) => {
+      if (!ok) {
+        submittedMoveKeys.delete(moveKey);
+      }
       if (executionLock.fen === snap.fen && executionLock.ply === snap.ply) {
         executionLock.active = false;
         executionLock.untilMs = 0;
@@ -546,6 +549,8 @@
       Array.isArray(ponderPlan.candidates) && ponderPlan.candidates.length > 0
     ) {
       const topP = ponderPlan.candidates[0];
+      const stObjHit = Core.fenToBoardState(targetFen);
+      const actualOpeningHit = stObjHit ? Core.detectOpening(stObjHit.board, cfg.selectedSide, targetFen, snap.ucis) : null;
       committedAnalysis = {
         fen: targetFen,
         turn: snap.turn,
@@ -554,8 +559,8 @@
         info: {
           depth: ponderPlan.depth,
           style: cfg.style,
-          opening: ponderPlan.opening || null,
-          gambit: ponderPlan.gambit || null,
+          opening: actualOpeningHit || ponderPlan.opening || null,
+          gambit: null,
           ponderHit: true,
         },
         committed: true,
@@ -569,6 +574,7 @@
         thinking: false,
         committed: true,
       });
+      if (committedAnalysis.info.opening) HUD.setOpening(committedAnalysis.info.opening);
       HUD.setStatus(`FINALIZED (Ponder Hit): ${topP.san} (${topP.display}) • Depth ${ponderPlan.depth}`, Core.THEME.success);
       addLog("FINALIZED", `Ply ${targetPly} (${cfg.selectedSide}): ${topP.san} [${topP.uci}] (Ponder Hit D${ponderPlan.depth})`);
       renderCurrentOverlay(false);
@@ -594,6 +600,7 @@
         skipDiagnostics: true,
         myClock,
         ply: targetPly,
+        ucis: snap.ucis || [],
         useBook: true,
         alienGambits: true,
       }, (snapProg) => {
@@ -686,11 +693,10 @@
       const pm = (cfg.premoveEnabled && cfg.ponderEnabled && res.premove)
         ? Object.assign({}, res.premove, { originFen: fenOpponentTurn })
         : null;
-      // Keep premove stored internally until opponent moves; NEVER show visual premove arrow/pill while waiting
-      ponderState.premove = null;
+      ponderState.premove = pm;
       ponderState.activePremove = pm;
       if (pm) {
-        addLog("PONDER", `Premove queued internally: ${pm.uci} (${pm.confidence}% consensus — visual hidden on opponent turn)`);
+        addLog("PONDER", `Premove queued: ${pm.uci} (${pm.confidence}% consensus)`);
         renderCurrentOverlay(false);
       }
     } catch (_) {}
@@ -701,12 +707,16 @@
     const uci = queuedPremove.uci;
     const targetFen = snap.fen;
 
-    if (snap.nativePremove) {
-      addLog("PREMOVE", `Skipped ${uci} — native ${snap.site} premove detected.`);
-      if (cfg.autoAnalyze) {
+    const fallbackToAnalysis = () => {
+      if (cfg.autoAnalyze && lastSnap && lastSnap.fen === targetFen && lastSnap.turn === cfg.selectedSide && !lastSnap.over) {
         lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
         runAnalysis(false);
       }
+    };
+
+    if (snap.nativePremove) {
+      addLog("PREMOVE", `Skipped ${uci} — native ${snap.site} premove detected.`);
+      fallbackToAnalysis();
       return;
     }
 
@@ -718,39 +728,38 @@
     if (!isLegal) {
       HUD.setStatus(`Premove ${uci} CANCELLED — opponent made it illegal.`, Core.THEME.warning);
       addLog("PREMOVE", `Cancelled illegal premove ${uci}`);
-      if (cfg.autoAnalyze) {
-        lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
-        runAnalysis(false);
-      }
+      fallbackToAnalysis();
       return;
     }
 
-    // Fast path: if ponder already verified this exact arrival FEN & best move, execute in 0ms
+    const canExecutePremove = !!(cfg.enabled && cfg.premoveEnabled && lastSnap && lastSnap.viewPly === null);
+
+    // Fast path: if ponder already verified this exact arrival FEN & best move, execute immediately
     const hitPlan = ponderState.plans && ponderState.plans[targetFen];
     const hitTop = hitPlan && Array.isArray(hitPlan.candidates) && hitPlan.candidates[0];
     if (hitTop && hitTop.uci === normUci) {
       const msg = `Premove ${normUci} verified via Ponder Hit (SAFE).`;
       HUD.setStatus(msg, Core.THEME.success);
       addLog("PREMOVE", msg);
-      if (cfg.autoplayEnabled && cfg.enabled && lastSnap && lastSnap.viewPly === null) {
+      if (canExecutePremove) {
         const fresh = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null) || lastSnap;
         if (fresh && fresh.fen === targetFen && fresh.turn === cfg.selectedSide && !fresh.over && !fresh.dragging) {
           const san = hitTop.san || C1.moveToSan(targetFen, normUci) || normUci;
-          const ok = dispatchMoveLocked(normUci, fresh, "PREMOVE", () => {
-            HUD.setStatus(`Premove EXECUTED: ${san}`, Core.THEME.success);
+          const ok = dispatchMoveLocked(normUci, fresh, "PREMOVE", (didRun) => {
+            if (didRun) {
+              HUD.setStatus(`Premove EXECUTED: ${san}`, Core.THEME.success);
+            } else {
+              fallbackToAnalysis();
+            }
           });
           if (ok) {
             addLog("PREMOVE", `Executed premove ${san} (${normUci}) immediately!`);
             return;
           }
         }
-      } else {
-        if (cfg.autoAnalyze && lastSnap && lastSnap.fen === targetFen && lastSnap.turn === cfg.selectedSide) {
-          lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
-          runAnalysis(false);
-        }
-        return;
       }
+      fallbackToAnalysis();
+      return;
     }
 
     const myClock = cfg.selectedSide === "white" ? snap.whiteClock : snap.blackClock;
@@ -770,12 +779,16 @@
       HUD.setStatus(res.message, color);
       addLog("PREMOVE", res.message);
 
-      if (res.status === "safe" && cfg.autoplayEnabled && cfg.enabled && lastSnap.viewPly === null) {
+      if ((res.status === "safe" || (isBullet && res.status === "caution")) && canExecutePremove) {
         const fresh = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null) || lastSnap;
         if (fresh && fresh.fen === targetFen && fresh.turn === cfg.selectedSide && !fresh.over && !fresh.dragging) {
           const san = C1.moveToSan(targetFen, normUci) || normUci;
-          const ok = dispatchMoveLocked(normUci, fresh, "PREMOVE", () => {
-            HUD.setStatus(`Premove EXECUTED: ${san}`, Core.THEME.success);
+          const ok = dispatchMoveLocked(normUci, fresh, "PREMOVE", (didRun) => {
+            if (didRun) {
+              HUD.setStatus(`Premove EXECUTED: ${san}`, Core.THEME.success);
+            } else {
+              fallbackToAnalysis();
+            }
           });
           if (ok) {
             addLog("PREMOVE", `Executed premove ${san} (${normUci}) immediately!`);
@@ -785,11 +798,7 @@
       }
     } catch (_) {}
 
-    // If not auto-executed (manual mode or unsafe/caution premove), run/finalize normal analysis
-    if (cfg.autoAnalyze && lastSnap && lastSnap.fen === targetFen && lastSnap.turn === cfg.selectedSide) {
-      lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
-      runAnalysis(false);
-    }
+    fallbackToAnalysis();
   }
 
   // ==========================================================================
@@ -1117,7 +1126,10 @@
     const previewIndex = isCommittedMatch ? (committedAnalysis.previewIndex || 0) : 0;
     const openingTag = isCommittedMatch && committedAnalysis.info ? committedAnalysis.info.openingTag : null;
 
-    const premove = null;
+    const activePm = (!lastSnap.over && lastSnap.viewPly === null && lastSnap.turn !== cfg.selectedSide && !lastSnap.nativePremove && cfg.enabled && cfg.premoveEnabled)
+      ? (ponderState.activePremove || ponderState.premove)
+      : null;
+    const premove = (activePm && (!activePm.originFen || activePm.originFen === lastSnap.fen)) ? activePm : null;
 
     const liveRec = (cfg.liveReviewEnabled && lastSnap.ply >= 1 && liveReviewState.recs[lastSnap.ply - 1])
       ? liveReviewState.recs[lastSnap.ply - 1]
@@ -1255,10 +1267,10 @@
         if (activeTab === "Review") HUD.updateReviewUI(reviewState);
       }
 
-      // Opening & Threats update once per new FEN
+      // Opening & Threats update once per new FEN (using actual played moves)
       const stateObj = Core.fenToBoardState(snap.fen);
       if (stateObj) {
-        HUD.setOpening(Core.detectOpening(stateObj.board, cfg.selectedSide, snap.fen));
+        HUD.setOpening(Core.detectOpening(stateObj.board, cfg.selectedSide, snap.fen, snap.ucis));
         HUD.updateThreats(Core.scanThreats(stateObj.board, cfg.selectedSide, stateObj), cfg.selectedSide);
       }
 
@@ -1278,11 +1290,16 @@
         const queued = ponderState.activePremove || ponderState.premove;
         ponderState.premove = null;
         ponderState.activePremove = null;
-        if (queued && queued.uci && queued.originFen !== snap.fen && cfg.enabled && cfg.ponderEnabled && cfg.premoveEnabled) {
+        if (queued && queued.uci && queued.originFen !== snap.fen && cfg.enabled && cfg.premoveEnabled) {
           handledByPremove = true;
           handleArrivalPremove(snap, queued);
         }
       }
+    }
+
+    // Trigger opponent-turn pondering if user enabled Ponder/Premove mid-opponent-turn
+    if (!fenChanged && cfg.enabled && cfg.ponderEnabled && snap.turn !== cfg.selectedSide && !snap.over && snap.viewPly === null && ponderState.fenRequested !== snap.fen) {
+      runPonder(snap.fen);
     }
 
     if (fenChanged || rectSig !== lastRectSig || nativePremoveChanged) {
@@ -1402,21 +1419,25 @@
         if (!next) {
           ponderState.premove = null;
           ponderState.activePremove = null;
+          ponderState.fenRequested = "";
+        } else {
+          ponderState.fenRequested = "";
         }
         saveSettings({ ponderEnabled: next, premoveEnabled: next ? cfg.premoveEnabled : false });
         HUD.setStatus(next ? "Opponent-turn pondering enabled." : "Pondering disabled.", Core.THEME.accent2);
       },
       onTogglePremove: () => {
-        if (!cfg.ponderEnabled) {
-          HUD.setStatus("Enable PONDER first to use Premove.", Core.THEME.warning);
-          return;
-        }
         const next = !cfg.premoveEnabled;
         if (!next) {
           ponderState.premove = null;
           ponderState.activePremove = null;
+          saveSettings({ premoveEnabled: false });
+          HUD.setStatus("Premove disabled.", Core.THEME.muted);
+        } else {
+          ponderState.fenRequested = "";
+          saveSettings({ ponderEnabled: true, premoveEnabled: true });
+          HUD.setStatus("Premove & Ponder ON — premoves execute on opponent move.", Core.THEME.success);
         }
-        saveSettings({ premoveEnabled: next });
       },
       onNewGame: () => {
         resetForNewGame(lastSnap, "Manual New Game reset");

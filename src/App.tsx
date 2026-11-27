@@ -148,7 +148,7 @@ export default function App() {
     openingTag?: { text: string; uci: string; warm: boolean } | null;
     fairPlayHumanized?: boolean;
   }>({});
-  const [premove, setPremove] = useState<{ uci: string; fromSq: string; toSq: string; confidence: number } | null>(null);
+  const [premove, setPremove] = useState<{ uci: string; fromSq: string; toSq: string; confidence: number; manual?: boolean; originFen?: string } | null>(null);
   const [liveRec, setLiveRec] = useState<ReviewRecord | null>(null);
   const [animBanner, setAnimBanner] = useState<AnimBannerState | null>(null);
   const [statusText, setStatusText] = useState('Ready — make a move or press Analyze.');
@@ -168,11 +168,13 @@ export default function App() {
   const bannerTimerRef = useRef<number | null>(null);
   const reviewCancelRef = useRef(false);
   const evalCacheRef = useRef<Map<string, { primary: Record<string, unknown>; secondWhiteCp: number | null }>>(new Map());
-  const premoveRef = useRef<{ uci: string; fromSq: string; toSq: string; confidence: number; manual?: boolean } | null>(null);
+  const premoveRef = useRef<{ uci: string; fromSq: string; toSq: string; confidence: number; manual?: boolean; originFen?: string } | null>(null);
   const executedPremoveKeyRef = useRef<string>('');
   const liveRecsRef = useRef<(ReviewRecord | null)[]>([]);
   const fenRef = useRef(fen);
   fenRef.current = fen;
+  const moveHistoryRef = useRef(moveHistory);
+  moveHistoryRef.current = moveHistory;
 
   const appendLog = useCallback((tag: string, msg: string) => {
     const d = new Date();
@@ -210,8 +212,9 @@ export default function App() {
 
   const openingName = useMemo(() => {
     if (!Core || !boardState) return 'Waiting for board';
-    return Core.detectOpening(boardState.board, selectedSide, displayFen);
-  }, [Core, boardState, selectedSide, displayFen]);
+    const seq = activeTab === 'Review' ? reviewMoves.slice(0, reviewViewPly) : moveHistory;
+    return Core.detectOpening(boardState.board, selectedSide, displayFen, seq);
+  }, [Core, boardState, selectedSide, displayFen, activeTab, reviewMoves, reviewViewPly, moveHistory]);
 
   const threats: ThreatReport = useMemo(() => {
     if (!Core || !boardState) {
@@ -291,7 +294,8 @@ export default function App() {
           bestMoveOnly,
           requireMultiPV: multiArrowEnabled,
           skipDiagnostics: true,
-          ply: moveHistory.length,
+          ply: moveHistoryRef.current.length,
+          ucis: moveHistoryRef.current,
           timeLimitOverride: engineMode === 'Deep' ? 2.2 : engineMode === 'Blitz' ? 0.95 : 0.35,
           useBook: true,
           alienGambits: true,
@@ -332,7 +336,7 @@ export default function App() {
       const nextFen = C1.applyMove(curFen, uci);
       if (!nextFen) return;
       const san = C1.moveToSan(curFen, uci) || uci;
-      const nextPly = plyOverride != null ? plyOverride : moveHistory.length + 1;
+      const nextPly = plyOverride != null ? plyOverride : moveHistoryRef.current.length + 1;
 
       searchTokenRef.current++;
       setSearching(false);
@@ -341,7 +345,9 @@ export default function App() {
       setFen(nextFen);
       fenRef.current = nextFen;
       setFenInput(nextFen);
-      setMoveHistory((h) => [...h, uci]);
+      const nextHistory = [...moveHistoryRef.current, uci];
+      moveHistoryRef.current = nextHistory;
+      setMoveHistory(nextHistory);
       setSanHistory((s) => [...s, san]);
       setLastMove({ from: uci.slice(0, 2), to: uci.slice(2, 4) });
       setCommittedFen('');
@@ -351,17 +357,19 @@ export default function App() {
 
       runLiveReviewForMove(curFen, nextFen, uci, san, nextPly);
 
+      // Opponent turn -> ponder (without overwriting any manual premove) & optional opponentAutoReply
       const nextTurn = (nextFen.split(' ')[1] || 'w') === 'b' ? 'black' : 'white';
       if (nextTurn !== selectedSide) {
         if (ponderEnabled && aiEnabled) {
           window.setTimeout(() => {
             if (fenRef.current !== nextFen) return;
+            if (premoveRef.current?.manual) return;
             const pRes = Core.computePonderPremove(nextFen, selectedSide, { style });
-            if (fenRef.current === nextFen && pRes && pRes.premove && premoveEnabled) {
-              // Store internally while keeping visual indicator immediately cleared during opponent turn
-              premoveRef.current = pRes.premove;
-              setPremove(null);
-              appendLog('PONDER', `Premove queued internally: ${pRes.premove.uci} (${pRes.premove.confidence}% consensus)`);
+            if (fenRef.current === nextFen && !premoveRef.current?.manual && pRes && pRes.premove && premoveEnabled) {
+              const pmObj = { ...pRes.premove, originFen: nextFen, manual: false };
+              premoveRef.current = pmObj;
+              setPremove(pmObj);
+              appendLog('PONDER', `Premove queued: ${pmObj.uci} (${pmObj.confidence}% consensus)`);
             }
           }, 20);
         }
@@ -378,6 +386,8 @@ export default function App() {
                 timeLimitOverride: 0.25,
                 bestMoveOnly: true,
                 skipDiagnostics: true,
+                ply: nextPly,
+                ucis: moveHistoryRef.current,
               });
               const replyBest = replyRes.candidates[0];
               if (replyBest && fenRef.current === nextFen) {
@@ -391,7 +401,9 @@ export default function App() {
                   setFen(afterReplyFen);
                   fenRef.current = afterReplyFen;
                   setFenInput(afterReplyFen);
-                  setMoveHistory((h) => [...h, replyBest.uci]);
+                  const afterHistory = [...moveHistoryRef.current, replyBest.uci];
+                  moveHistoryRef.current = afterHistory;
+                  setMoveHistory(afterHistory);
                   setSanHistory((s) => [...s, replySan]);
                   setLastMove({ from: replyBest.uci.slice(0, 2), to: replyBest.uci.slice(2, 4) });
                   setCommittedFen('');
@@ -399,21 +411,27 @@ export default function App() {
                   runLiveReviewForMove(nextFen, afterReplyFen, replyBest.uci, replySan, nextPly + 1);
 
                   const pmKey = `${afterReplyFen}|${armedPremove?.uci || ''}`;
-                  if (armedPremove && (armedPremove.manual || (ponderEnabled && autoplayEnabled)) && premoveEnabled && aiEnabled && executedPremoveKeyRef.current !== pmKey) {
+                  const canRunPm = armedPremove && (armedPremove.manual || (ponderEnabled && premoveEnabled)) && executedPremoveKeyRef.current !== pmKey;
+                  if (canRunPm && armedPremove) {
                     const legalReply = C1.legalMoves(afterReplyFen) || [];
-                    if (legalReply.includes(armedPremove.uci)) {
+                    const afterState = Core.fenToBoardState(afterReplyFen);
+                    const normPmUci = afterState && Core.normalizeCastlingUci
+                      ? Core.normalizeCastlingUci(afterState.board, selectedSide, armedPremove.uci)
+                      : armedPremove.uci;
+                    const execPmUci = legalReply.includes(normPmUci) ? normPmUci : (legalReply.includes(armedPremove.uci) ? armedPremove.uci : null);
+                    if (execPmUci) {
                       const reval = armedPremove.manual
-                        ? { status: 'safe', level: 'success', message: `Manual premove ${armedPremove.uci} EXECUTED.` }
-                        : Core.revalidatePremove(afterReplyFen, armedPremove.uci, selectedSide, { fast: true });
+                        ? { status: 'safe', level: 'success', message: `Premove ${execPmUci} EXECUTED.` }
+                        : Core.revalidatePremove(afterReplyFen, execPmUci, selectedSide, { fast: true });
                       appendLog('PREMOVE', reval.message);
                       setFooter(reval.message, reval.status === 'safe' ? '#4AC688' : reval.status === 'caution' ? '#F0B84C' : '#E85A5A');
-                      if (reval.status === 'safe') {
+                      if (reval.status === 'safe' || (armedPremove.manual && reval.status !== 'cancel')) {
                         executedPremoveKeyRef.current = pmKey;
                         window.setTimeout(() => {
                           if (fenRef.current === afterReplyFen) {
-                            applyBoardMove(armedPremove.uci, true, afterReplyFen, nextPly + 2);
+                            applyBoardMove(execPmUci, true, afterReplyFen, nextPly + 1);
                           }
-                        }, 55);
+                        }, 45);
                         return;
                       }
                     } else {
@@ -433,21 +451,27 @@ export default function App() {
         }
       } else {
         const pmKey = `${nextFen}|${queuedBeforeMove?.uci || ''}`;
-        if (queuedBeforeMove && premoveEnabled && (queuedBeforeMove.manual || (ponderEnabled && autoplayEnabled)) && executedPremoveKeyRef.current !== pmKey) {
+        const canRunQueued = queuedBeforeMove && (queuedBeforeMove.manual || (ponderEnabled && premoveEnabled)) && executedPremoveKeyRef.current !== pmKey;
+        if (canRunQueued && queuedBeforeMove) {
           const legalReply = C1.legalMoves(nextFen) || [];
-          if (legalReply.includes(queuedBeforeMove.uci)) {
+          const nextState = Core.fenToBoardState(nextFen);
+          const normPmUci = nextState && Core.normalizeCastlingUci
+            ? Core.normalizeCastlingUci(nextState.board, selectedSide, queuedBeforeMove.uci)
+            : queuedBeforeMove.uci;
+          const execPmUci = legalReply.includes(normPmUci) ? normPmUci : (legalReply.includes(queuedBeforeMove.uci) ? queuedBeforeMove.uci : null);
+          if (execPmUci) {
             const reval = queuedBeforeMove.manual
-              ? { status: 'safe', level: 'success', message: `Premove ${queuedBeforeMove.uci} EXECUTED.` }
-              : Core.revalidatePremove(nextFen, queuedBeforeMove.uci, selectedSide, { fast: true });
+              ? { status: 'safe', level: 'success', message: `Premove ${execPmUci} EXECUTED.` }
+              : Core.revalidatePremove(nextFen, execPmUci, selectedSide, { fast: true });
             appendLog('PREMOVE', reval.message);
             setFooter(reval.message, reval.status === 'safe' ? '#4AC688' : reval.status === 'caution' ? '#F0B84C' : '#E85A5A');
-            if (reval.status === 'safe') {
+            if (reval.status === 'safe' || (queuedBeforeMove.manual && reval.status !== 'cancel')) {
               executedPremoveKeyRef.current = pmKey;
               window.setTimeout(() => {
                 if (fenRef.current === nextFen) {
-                  applyBoardMove(queuedBeforeMove.uci, true, nextFen, nextPly + 1);
+                  applyBoardMove(execPmUci, true, nextFen, nextPly);
                 }
-              }, 55);
+              }, 45);
               return;
             }
           } else {
@@ -461,7 +485,7 @@ export default function App() {
         }
       }
     },
-    [C1, Core, moveHistory.length, selectedSide, ponderEnabled, aiEnabled, style, premoveEnabled, opponentAutoReply, autoplayEnabled, autoAnalyze, runAnalysis, runLiveReviewForMove, appendLog, setFooter]
+    [C1, Core, moveHistory.length, selectedSide, ponderEnabled, aiEnabled, style, premoveEnabled, opponentAutoReply, autoAnalyze, runAnalysis, runLiveReviewForMove, appendLog, setFooter]
   );
 
   // Autoplay when enabled and on selectedSide's turn for a committed decision
@@ -501,20 +525,31 @@ export default function App() {
       }
     }
 
-    // Manual premove queuing on opponent's turn: immediately clear visual indicator upon registration
-    if (boardState.turn !== selectedSide && premoveEnabled) {
+    // Queue or replace a manual premove anytime while waiting for opponent (both colors & orientations)
+    if (boardState.turn !== selectedSide) {
       if (selectedSq && selectedSq !== sq) {
         const sFile = selectedSq.charCodeAt(0) - 96;
         const sRank = parseInt(selectedSq[1], 10);
         const sPiece = boardState.board[sRank]?.[sFile];
         if (sPiece && sPiece.color === selectedSide) {
           const isPromoRank = sPiece.kind === 'pawn' && ((selectedSide === 'white' && sq[1] === '8') || (selectedSide === 'black' && sq[1] === '1'));
-          const pmUci = `${selectedSq}${sq}${isPromoRank ? 'q' : ''}`;
-          premoveRef.current = { uci: pmUci, fromSq: selectedSq, toSq: sq, confidence: 100, manual: true };
-          setPremove(null);
+          const rawPmUci = `${selectedSq}${sq}${isPromoRank ? 'q' : ''}`;
+          const pmUci = Core?.normalizeCastlingUci
+            ? Core.normalizeCastlingUci(boardState.board, selectedSide, rawPmUci)
+            : rawPmUci;
+          const pmObj = {
+            uci: pmUci,
+            fromSq: pmUci.slice(0, 2),
+            toSq: pmUci.slice(2, 4),
+            confidence: 100,
+            manual: true,
+            originFen: fen,
+          };
+          premoveRef.current = pmObj;
+          setPremove(pmObj);
           setSelectedSq(null);
-          appendLog('PREMOVE', `Queued premove ${pmUci} internally (visual cleared immediately).`);
-          setFooter(`Premove ${pmUci} queued — waiting for opponent.`, '#A8A199');
+          appendLog('PREMOVE', `Queued premove ${pmUci} — waiting for opponent.`);
+          setFooter(`Premove ${pmUci} queued — will execute on opponent move.`, '#EC4038');
           return;
         }
       }
@@ -522,7 +557,20 @@ export default function App() {
       const rank = parseInt(sq[1], 10);
       const piece = boardState.board[rank]?.[file];
       if (piece && piece.color === selectedSide) {
+        if (selectedSq === sq && premoveRef.current) {
+          premoveRef.current = null;
+          setPremove(null);
+          setSelectedSq(null);
+          setFooter('Premove cleared.', '#A8A199');
+          return;
+        }
         setSelectedSq(sq === selectedSq ? null : sq);
+        return;
+      }
+      if (premoveRef.current && !selectedSq) {
+        premoveRef.current = null;
+        setPremove(null);
+        setFooter('Premove cancelled.', '#A8A199');
         return;
       }
     }
@@ -546,7 +594,9 @@ export default function App() {
     setFen(preset.fen);
     fenRef.current = preset.fen;
     setFenInput(preset.fen);
-    setMoveHistory(preset.ucis ? [...preset.ucis] : []);
+    const nextUcis = preset.ucis ? [...preset.ucis] : [];
+    moveHistoryRef.current = nextUcis;
+    setMoveHistory(nextUcis);
     liveRecsRef.current = [];
     if (C1 && Core && preset.ucis && preset.ucis.length > 0) {
       const built = Core.ReviewHelpers.buildPositions(START_FEN, preset.ucis);
@@ -714,8 +764,15 @@ export default function App() {
       }
     }
 
+    // Synchronized Premove Arrow while waiting for opponent
+    if (premove && boardState && boardState.turn !== selectedSide && (!premove.originFen || premove.originFen === fen)) {
+      const f = sqToCoords(premove.fromSq, flipped);
+      const t = sqToCoords(premove.toSq, flipped);
+      arrows.push({ x1: f.cx, y1: f.cy, x2: t.cx, y2: t.cy, color: '#EC4038', opacity: 0.92, dashed: true, toSq: premove.toSq });
+    }
+
     return arrows;
-  }, [aiEnabled, activeTab, activeReviewMoveUci, activeReviewRec, Core, flipped, arrowEnabled, isCommittedMatch, multiArrowEnabled, bestMoveOnly, candidates, activeCand]);
+  }, [aiEnabled, activeTab, activeReviewMoveUci, activeReviewRec, Core, flipped, arrowEnabled, isCommittedMatch, multiArrowEnabled, bestMoveOnly, candidates, activeCand, premove, boardState, selectedSide, fen]);
 
   const lightTile = boardTheme === 'chesscom' ? '#EBECD0' : '#F0D9B5';
   const darkTile = boardTheme === 'chesscom' ? '#739552' : '#B58863';
@@ -1034,8 +1091,24 @@ export default function App() {
                 );
               })}
 
-            {/* Premove indicator stays cleared visually while queued internally on opponent turn */}
-            {false && premove && <></>}
+            {/* Synchronized Premove Target Ring & Pill (shown while queued on opponent turn; cleared immediately on execution) */}
+            {activeTab !== 'Review' && premove && boardState && boardState.turn !== selectedSide && (!premove.originFen || premove.originFen === fen) && (() => {
+              const pos = sqToCoords(premove.toSq, flipped);
+              return (
+                <>
+                  <div
+                    style={{ left: `${(pos.col + 0.5) * 12.5}%`, top: `${(pos.row + 0.5) * 12.5}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 w-[9.5%] h-[9.5%] rounded-full border-[2.5px] border-[#EC4038] pointer-events-none z-20"
+                  />
+                  <div
+                    style={{ left: `${(pos.col + 0.5) * 12.5}%`, top: `${Math.max(4, pos.row * 12.5 - 1)}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 px-2 py-0.5 rounded-full bg-[#EC4038] text-[10px] font-black text-white shadow-lg pointer-events-none z-20 whitespace-nowrap"
+                  >
+                    PREMOVE
+                  </div>
+                </>
+              );
+            })()}
 
             {/* Floating Opening / Gambit Tag */}
             {aiEnabled && activeTab !== 'Review' && analysisInfo.openingTag && analysisInfo.openingTag.uci.length >= 4 && (() => {
@@ -1112,11 +1185,19 @@ export default function App() {
                 setFooter('Invalid FEN string.', '#E85A5A');
                 return;
               }
+              searchTokenRef.current++;
+              setSearching(false);
+              setCommittedFen('');
+              setCandidates([]);
               setStartFen(fenInput);
               setFen(fenInput);
+              fenRef.current = fenInput;
+              moveHistoryRef.current = [];
               setMoveHistory([]);
               setSanHistory([]);
               setLastMove(null);
+              premoveRef.current = null;
+              setPremove(null);
               const turn = (fenInput.split(' ')[1] || 'w') === 'b' ? 'black' : 'white';
               setSelectedSide(turn);
               runAnalysis(fenInput, turn);
@@ -1672,7 +1753,17 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => setPonderEnabled((v) => !v)}
+                    onClick={() => setPonderEnabled((v) => {
+                      const next = !v;
+                      if (!next) {
+                        setPremoveEnabled(false);
+                        if (premoveRef.current && !premoveRef.current.manual) {
+                          premoveRef.current = null;
+                          setPremove(null);
+                        }
+                      }
+                      return next;
+                    })}
                     className={`h-9 rounded-[10px] border border-white/12 text-[11.5px] font-extrabold cursor-pointer ${
                       ponderEnabled ? 'bg-[#4AC688]' : 'bg-[#26232C]'
                     }`}
@@ -1681,12 +1772,20 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => ponderEnabled && setPremoveEnabled((v) => !v)}
+                    onClick={() => setPremoveEnabled((v) => {
+                      const next = !v;
+                      if (next && !ponderEnabled) setPonderEnabled(true);
+                      if (!next && premoveRef.current && !premoveRef.current.manual) {
+                        premoveRef.current = null;
+                        setPremove(null);
+                      }
+                      return next;
+                    })}
                     className={`h-9 rounded-[10px] border border-white/12 text-[11.5px] font-extrabold cursor-pointer ${
-                      ponderEnabled && premoveEnabled ? 'bg-[#EC4038]' : 'bg-[#26232C]'
-                    } ${!ponderEnabled ? 'opacity-55' : ''}`}
+                      premoveEnabled ? 'bg-[#EC4038]' : 'bg-[#26232C]'
+                    }`}
                   >
-                    {!ponderEnabled ? 'PREMOVE: needs Ponder' : premoveEnabled ? 'PREMOVE: ON' : 'PREMOVE: OFF'}
+                    PREMOVE: {premoveEnabled ? 'ON' : 'OFF'}
                   </button>
 
                   <button

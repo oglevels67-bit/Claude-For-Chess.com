@@ -140,7 +140,8 @@ export interface ClaudeCoreAPI {
     };
   };
   fenToBoardState: (fen: string) => BoardState | null;
-  detectOpening: (board: (BoardCellPiece | null)[][], side: string, fen: string) => string;
+  normalizeCastlingUci?: (board: (BoardCellPiece | null)[][] | null, color: string | null, uci: string) => string;
+  detectOpening: (board: (BoardCellPiece | null)[][], side: string, fen: string, ucis?: string[]) => string;
   scanThreats: (board: (BoardCellPiece | null)[][], side: string, meta?: BoardState | null) => ThreatReport;
   formatScore: (score: number) => string;
   formatScoreCompact: (score: number, side: string) => string;
