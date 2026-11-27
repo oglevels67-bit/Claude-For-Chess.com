@@ -36,7 +36,8 @@
       }
       .launcher:hover { transform: translateY(-2px); filter: brightness(1.08); }
       .hub {
-        position: fixed; width: 520px; background: rgba(14, 16, 22, 0.96);
+        position: fixed; width: 520px; height: 600px; display: flex; flex-direction: column;
+        background: rgba(14, 16, 22, 0.96);
         backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
         border: 1.2px solid rgba(110, 140, 215, 0.58);
         border-radius: 18px; box-shadow: 0 24px 64px rgba(0,0,0,0.68);
@@ -44,6 +45,7 @@
         transform-origin: top left;
         transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.2, 0.85, 0.3, 1.15);
       }
+      .hub.collapsed { height: 64px; }
       .hub.hidden { opacity: 0; pointer-events: none; transform: scale(0.86); }
       .header {
         height: 64px; padding: 8px 16px 6px; position: relative; cursor: grab;
@@ -215,12 +217,33 @@
     }
   }
 
+  function applyHostStyles() {
+    if (!hostEl) return;
+    hostEl.style.cssText =
+      "all:initial;position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:2147483647;display:block !important;visibility:visible !important;opacity:1 !important;pointer-events:auto;";
+  }
+
+  function ensureMounted() {
+    if (!hostEl) return false;
+    const parent = document.documentElement || document.body;
+    if (parent && !parent.contains(hostEl)) {
+      applyHostStyles();
+      parent.appendChild(hostEl);
+      computeResponsiveScale();
+    }
+    return true;
+  }
+
   function mount(cbHandlers = {}) {
     handlers = cbHandlers;
-    if (hostEl && document.body && document.body.contains(hostEl)) return;
+    if (hostEl) {
+      ensureMounted();
+      return;
+    }
 
     hostEl = document.createElement("div");
     hostEl.id = "claude5-hud-host";
+    applyHostStyles();
     shadow = hostEl.attachShadow({ mode: "open" });
 
     const style = document.createElement("style");
@@ -518,10 +541,7 @@
     setArrowBtn.addEventListener("click", () => handlers.onToggleArrows && handlers.onToggleArrows());
     setMultiArrowBtn.addEventListener("click", () => handlers.onToggleMultiArrows && handlers.onToggleMultiArrows());
     setResetWinBtn.addEventListener("click", () => {
-      state.x = null; state.y = null; state.collapsed = false;
-      hub.classList.remove("collapsed"); minBtn.textContent = "—";
-      computeResponsiveScale();
-      setStatus("Window position reset.", "#4AC688");
+      resetWindow();
     });
     setBestOnlyBtn.addEventListener("click", () => handlers.onToggleBestOnly && handlers.onToggleBestOnly());
     setPonderBtn.addEventListener("click", () => handlers.onTogglePonder && handlers.onTogglePonder());
@@ -561,7 +581,7 @@
 
     window.addEventListener("resize", computeResponsiveScale);
     computeResponsiveScale();
-    (document.body || document.documentElement).appendChild(hostEl);
+    (document.documentElement || document.body).appendChild(hostEl);
   }
 
   function selectTab(tabName) {
@@ -591,7 +611,34 @@
   let lastCandSig = "";
   let lastRevHeaderSig = "";
 
+  const uiSnapshot = {
+    statusText: "Ready — open Chess.com or Lichess and press Analyze.",
+    statusColor: "#A8A199",
+    opening: "waiting for Chess.com / Lichess board",
+    evalWhiteScore: 0,
+    calculating: false,
+    calcDepth: 0,
+    keepCommitted: false,
+    candidatesPayload: { candidates: [], previewIndex: 0, selectedSide: "white", info: {}, thinking: false, committed: false },
+    threats: null,
+    threatsSide: "white",
+    liveReview: { enabled: true, lastRec: null, statusText: "Live Review: waiting for moves..." },
+  };
+
+  function resetWindow() {
+    if (!els.hub) return;
+    state.x = null; state.y = null; state.collapsed = false; state.visible = true;
+    els.hub.classList.remove("collapsed", "hidden");
+    els.launcher.style.display = "none";
+    const minBtnEl = els.hub.querySelector(".win-btn");
+    if (minBtnEl) minBtnEl.textContent = "—";
+    computeResponsiveScale();
+    setStatus("Window position reset.", "#4AC688");
+  }
+
   function setStatus(text, color = "#A8A199") {
+    uiSnapshot.statusText = text;
+    uiSnapshot.statusColor = color;
     if (!els.footerStatus) return;
     const sig = `${text}|${color}`;
     if (sig === lastStatusSig) return;
@@ -601,6 +648,7 @@
   }
 
   function setEvalBar(whiteScore) {
+    uiSnapshot.evalWhiteScore = Number(whiteScore) || 0;
     if (!els.evalFill) return;
     const clampedScore = Math.max(-1100, Math.min(1100, Number(whiteScore) || 0));
     const sig = `${clampedScore}`;
@@ -701,6 +749,9 @@
   }
 
   function setCalculatingState({ calculating, depth, keepCommitted }) {
+    uiSnapshot.calculating = !!calculating;
+    uiSnapshot.calcDepth = depth || 0;
+    uiSnapshot.keepCommitted = !!keepCommitted;
     if (!els.hub) return;
     if (calculating) {
       els.bestBadge.classList.add("calculating");
@@ -734,6 +785,15 @@
   }
 
   function updateCandidates({ candidates, previewIndex, selectedSide, info, thinking, committed, badgeOverride }) {
+    uiSnapshot.candidatesPayload = {
+      candidates: candidates || [],
+      previewIndex: previewIndex || 0,
+      selectedSide: selectedSide || "white",
+      info: info || {},
+      thinking: !!thinking,
+      committed: !!committed,
+      badgeOverride: badgeOverride || null,
+    };
     if (!els.hub) return;
     const list = candidates || [];
     const idx = Math.max(0, Math.min(previewIndex || 0, Math.max(0, list.length - 1)));
@@ -799,6 +859,10 @@
   }
 
   function updateThreats(report, selectedSide) {
+    if (report) {
+      uiSnapshot.threats = report;
+      uiSnapshot.threatsSide = selectedSide || "white";
+    }
     if (!els.hub || !report) return;
     const summarize = (arr, empty) => {
       if (!arr || arr.length === 0) return empty;
@@ -825,6 +889,11 @@
   }
 
   function updateLiveReviewStrip(enabled, lastRec, statusText) {
+    uiSnapshot.liveReview = {
+      enabled: !!enabled,
+      lastRec: lastRec || null,
+      statusText: statusText || "Live Review: waiting for moves...",
+    };
     if (!els.liveBadge) return;
     if (!enabled) {
       els.liveBadge.textContent = "OFF";
@@ -941,6 +1010,7 @@
     updateLiveReviewStrip,
     updateReviewUI,
     setOpening: (txt) => {
+      uiSnapshot.opening = txt || "waiting for Chess.com / Lichess board";
       if (!els.openingLbl) return;
       const next = "Opening: " + txt;
       if (next !== lastOpeningSig) {
@@ -949,6 +1019,9 @@
       }
     },
     setAnalyzingButton,
+    ensureMounted,
+    resetWindow,
     getState: () => Object.assign({}, state),
+    getUiSnapshot: () => Object.assign({}, uiSnapshot, { hudState: Object.assign({}, state) }),
   };
 })(typeof globalThis !== "undefined" ? globalThis : self);

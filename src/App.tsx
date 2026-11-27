@@ -411,8 +411,9 @@ export default function App() {
                   runLiveReviewForMove(nextFen, afterReplyFen, replyBest.uci, replySan, nextPly + 1);
 
                   const pmKey = `${afterReplyFen}|${armedPremove?.uci || ''}`;
-                  const canRunPm = armedPremove && (armedPremove.manual || (ponderEnabled && premoveEnabled)) && executedPremoveKeyRef.current !== pmKey;
-                  if (canRunPm && armedPremove) {
+                  const canCheckPm = armedPremove && (armedPremove.manual || (ponderEnabled && premoveEnabled)) && executedPremoveKeyRef.current !== pmKey;
+                  const canAutoExecPm = !!(armedPremove && (armedPremove.manual || autoplayEnabled));
+                  if (canCheckPm && armedPremove) {
                     const legalReply = C1.legalMoves(afterReplyFen) || [];
                     const afterState = Core.fenToBoardState(afterReplyFen);
                     const normPmUci = afterState && Core.normalizeCastlingUci
@@ -425,7 +426,7 @@ export default function App() {
                         : Core.revalidatePremove(afterReplyFen, execPmUci, selectedSide, { fast: true });
                       appendLog('PREMOVE', reval.message);
                       setFooter(reval.message, reval.status === 'safe' ? '#4AC688' : reval.status === 'caution' ? '#F0B84C' : '#E85A5A');
-                      if (reval.status === 'safe' || (armedPremove.manual && reval.status !== 'cancel')) {
+                      if (canAutoExecPm && (reval.status === 'safe' || (armedPremove.manual && reval.status !== 'cancel'))) {
                         executedPremoveKeyRef.current = pmKey;
                         window.setTimeout(() => {
                           if (fenRef.current === afterReplyFen) {
@@ -451,8 +452,9 @@ export default function App() {
         }
       } else {
         const pmKey = `${nextFen}|${queuedBeforeMove?.uci || ''}`;
-        const canRunQueued = queuedBeforeMove && (queuedBeforeMove.manual || (ponderEnabled && premoveEnabled)) && executedPremoveKeyRef.current !== pmKey;
-        if (canRunQueued && queuedBeforeMove) {
+        const canCheckQueued = queuedBeforeMove && (queuedBeforeMove.manual || (ponderEnabled && premoveEnabled)) && executedPremoveKeyRef.current !== pmKey;
+        const canAutoExecQueued = !!(queuedBeforeMove && (queuedBeforeMove.manual || autoplayEnabled));
+        if (canCheckQueued && queuedBeforeMove) {
           const legalReply = C1.legalMoves(nextFen) || [];
           const nextState = Core.fenToBoardState(nextFen);
           const normPmUci = nextState && Core.normalizeCastlingUci
@@ -465,7 +467,7 @@ export default function App() {
               : Core.revalidatePremove(nextFen, execPmUci, selectedSide, { fast: true });
             appendLog('PREMOVE', reval.message);
             setFooter(reval.message, reval.status === 'safe' ? '#4AC688' : reval.status === 'caution' ? '#F0B84C' : '#E85A5A');
-            if (reval.status === 'safe' || (queuedBeforeMove.manual && reval.status !== 'cancel')) {
+            if (canAutoExecQueued && (reval.status === 'safe' || (queuedBeforeMove.manual && reval.status !== 'cancel'))) {
               executedPremoveKeyRef.current = pmKey;
               window.setTimeout(() => {
                 if (fenRef.current === nextFen) {
@@ -485,7 +487,7 @@ export default function App() {
         }
       }
     },
-    [C1, Core, moveHistory.length, selectedSide, ponderEnabled, aiEnabled, style, premoveEnabled, opponentAutoReply, autoAnalyze, runAnalysis, runLiveReviewForMove, appendLog, setFooter]
+    [C1, Core, moveHistory.length, selectedSide, ponderEnabled, aiEnabled, style, premoveEnabled, autoplayEnabled, opponentAutoReply, autoAnalyze, runAnalysis, runLiveReviewForMove, appendLog, setFooter]
   );
 
   // Autoplay when enabled and on selectedSide's turn for a committed decision

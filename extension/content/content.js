@@ -732,7 +732,7 @@
       return;
     }
 
-    const canExecutePremove = !!(cfg.enabled && cfg.premoveEnabled && lastSnap && lastSnap.viewPly === null);
+    const canExecutePremove = !!(cfg.enabled && cfg.autoplayEnabled && cfg.premoveEnabled && lastSnap && lastSnap.viewPly === null);
 
     // Fast path: if ponder already verified this exact arrival FEN & best move, execute immediately
     const hitPlan = ponderState.plans && ponderState.plans[targetFen];
@@ -1199,6 +1199,7 @@
   }
 
   function pollTick() {
+    HUD.ensureMounted();
     const snap = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null);
     if (!snap) {
       if (lastSnap) {
@@ -1343,7 +1344,7 @@
   }
 
   function mountEverything() {
-    HUD.mount({
+    const hudHandlers = {
       onAnalyze: () => {
         lastAutoSig = "";
         runAnalysis(true);
@@ -1407,6 +1408,9 @@
         saveSettings({ autoAnalyze: next });
         HUD.setStatus(next ? "Auto turn-sync ON." : "Auto turn-sync OFF.", next ? Core.THEME.success : Core.THEME.muted);
       },
+      onToggleOverlay: () => {
+        saveSettings({ overlayEnabled: !cfg.overlayEnabled });
+      },
       onToggleHighlights: () => saveSettings({ highlightsEnabled: !cfg.highlightsEnabled }),
       onToggleArrows: () => saveSettings({ arrowEnabled: !cfg.arrowEnabled }),
       onToggleMultiArrows: () => saveSettings({ multiArrowEnabled: !cfg.multiArrowEnabled }),
@@ -1432,11 +1436,16 @@
           ponderState.premove = null;
           ponderState.activePremove = null;
           saveSettings({ premoveEnabled: false });
-          HUD.setStatus("Premove disabled.", Core.THEME.muted);
+          HUD.setStatus("Premove advisory disabled.", Core.THEME.muted);
         } else {
           ponderState.fenRequested = "";
           saveSettings({ ponderEnabled: true, premoveEnabled: true });
-          HUD.setStatus("Premove & Ponder ON — premoves execute on opponent move.", Core.THEME.success);
+          HUD.setStatus(
+            cfg.autoplayEnabled
+              ? "Premove & Ponder ON — auto-plays prepared move on opponent reply."
+              : "Premove & Ponder ON — red dashed arrow shows move to prepare.",
+            Core.THEME.success
+          );
         }
       },
       onNewGame: () => {
@@ -1448,6 +1457,7 @@
         copyTextToClipboard(text).then(() => {
           HUD.setStatus(`Copied ${gameLog.length} log entries to clipboard.`, Core.THEME.success);
         });
+        return text;
       },
       onClearLog: () => {
         gameLog.length = 0;
@@ -1491,7 +1501,9 @@
         activeTab = tabName;
         renderCurrentOverlay(false);
       },
-    });
+    };
+
+    HUD.mount(hudHandlers);
 
     try {
       chrome.storage.local.get(["claudeSettings"], (res) => {
@@ -1531,6 +1543,30 @@
           sendResponse(Adapter.getHealth());
           return false;
         }
+        if (msg.type === "CLAUDE_GET_STATE") {
+          const uiSnap = HUD.getUiSnapshot();
+          const sum = Core.ReviewHelpers.summarise(reviewState.plies, reviewState.myColor || 1);
+          sendResponse({
+            ok: true,
+            health: Adapter.getHealth(),
+            cfg,
+            ui: uiSnap,
+            activeTab,
+            reviewState: {
+              reviewing: reviewState.reviewing,
+              progressText: reviewState.progressText,
+              backendUsed: reviewState.backendUsed,
+              viewPly: reviewState.viewPly,
+              myColor: reviewState.myColor,
+              moves: reviewState.moves,
+              sans: reviewState.sans,
+              plies: reviewState.plies,
+              summary: sum,
+            },
+            gameLogCount: gameLog.length,
+          });
+          return false;
+        }
         if (msg.type === "CLAUDE_TOGGLE_HUD") {
           const next = typeof msg.visible === "boolean" ? msg.visible : !HUD.getState().visible;
           HUD.setVisible(next);
@@ -1547,6 +1583,58 @@
         if (msg.type === "CLAUDE_UPDATE_SETTINGS" && msg.patch) {
           saveSettings(msg.patch);
           sendResponse({ ok: true });
+          return false;
+        }
+        if (msg.type === "CLAUDE_ACTION") {
+          const a = msg.action;
+          const v = msg.value;
+          const map = {
+            analyze: () => hudHandlers.onAnalyze(),
+            previewCandidate: () => hudHandlers.onPreviewCandidate(Number(v) || 0),
+            toggleAI: () => hudHandlers.onToggleAI(),
+            toggleSide: () => hudHandlers.onToggleSide(),
+            cycleMode: () => hudHandlers.onCycleMode(),
+            cycleStyle: () => hudHandlers.onCycleStyle(),
+            cycleElo: () => hudHandlers.onCycleElo(),
+            toggleAuto: () => hudHandlers.onToggleAuto(),
+            toggleOverlay: () => hudHandlers.onToggleOverlay(),
+            toggleHighlights: () => hudHandlers.onToggleHighlights(),
+            toggleArrows: () => hudHandlers.onToggleArrows(),
+            toggleMultiArrows: () => hudHandlers.onToggleMultiArrows(),
+            toggleBestOnly: () => hudHandlers.onToggleBestOnly(),
+            togglePonder: () => hudHandlers.onTogglePonder(),
+            togglePremove: () => hudHandlers.onTogglePremove(),
+            newGame: () => hudHandlers.onNewGame(),
+            clearLog: () => hudHandlers.onClearLog(),
+            cycleFairPlay: () => hudHandlers.onCycleFairPlay(),
+            toggleGambitsAny: () => hudHandlers.onToggleGambitsAny(),
+            cycleReviewSource: () => hudHandlers.onCycleReviewSource(),
+            runFairPlayTest: () => hudHandlers.onRunFairPlayTest(),
+            toggleLiveReview: () => hudHandlers.onToggleLiveReview(),
+            toggleAutoplay: () => hudHandlers.onToggleAutoplay(),
+            reviewStartStop: () => hudHandlers.onReviewStartStop(),
+            reviewStep: () => hudHandlers.onReviewStep(v),
+            resetWindow: () => HUD.resetWindow(),
+            selectTab: () => HUD.selectTab(v),
+          };
+          if (a === "copyLog") {
+            const logText = hudHandlers.onCopyLog();
+            sendResponse({ ok: true, logText });
+            return false;
+          }
+          if (a === "toggleHud") {
+            const next = typeof v === "boolean" ? v : !HUD.getState().visible;
+            HUD.setVisible(next);
+            saveSettings({ hudVisible: next });
+            sendResponse({ ok: true, visible: next });
+            return false;
+          }
+          if (map[a]) {
+            map[a]();
+            sendResponse({ ok: true, cfg });
+            return false;
+          }
+          sendResponse({ ok: false, error: "Unknown action" });
           return false;
         }
         return false;

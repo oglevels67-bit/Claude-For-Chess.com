@@ -3,138 +3,195 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Claude 5 — Grandmaster Chess Cockpit</title>
+  <title>Claude 6 — Gemini Edition Cockpit</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <div class="popup-shell">
-    <header class="popup-header">
-      <div class="brand-wrap">
-        <img src="../icons/icon48.png" alt="Claude 5" class="brand-icon" />
-        <div class="brand-text">
-          <div class="brand-title">Claude <span class="coral">6</span> <span class="edition">GEMINI</span></div>
-          <div class="brand-sub">100% Free &amp; Local Engine • No Limits</div>
+  <div class="hub">
+    <!-- Header (matches Claude5_RoChess.lua) -->
+    <header class="header">
+      <div class="title-row">
+        <div class="brand-left">
+          <img src="../icons/icon48.png" alt="Claude 6" class="brand-icon" />
+          <div class="title">Claude <span class="coral">6</span> <span class="sub">GEMINI EDITION</span></div>
+        </div>
+        <div class="win-btns">
+          <button id="hdr-hud-btn" class="hdr-pill-btn" title="Show/Hide Floating In-Page HUD">HUD: ON</button>
         </div>
       </div>
-      <label class="switch" title="Master Engine Power">
-        <input type="checkbox" id="master-toggle" checked />
-        <span class="slider"></span>
-      </label>
+      <div class="pill-strip">
+        <span id="fp-pill" class="pill">FP: OFF</span>
+        <span id="live-pill" class="pill">LIVE: ON</span>
+        <span id="eng-pill" class="pill eng">BLITZ • NORMAL</span>
+      </div>
     </header>
 
-    <div class="quick-actions">
-      <button id="toggle-hud-btn" class="action-btn action-primary">SHOW / HIDE COCKPIT HUD</button>
-      <button id="analyze-now-btn" class="action-btn action-secondary">ANALYZE</button>
-    </div>
+    <!-- 4 Navigation Tabs -->
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="Analyze">ANALYZE</button>
+      <button class="tab-btn" data-tab="Threats">THREATS</button>
+      <button class="tab-btn" data-tab="Review">REVIEW</button>
+      <button class="tab-btn" data-tab="Settings">SETTINGS</button>
+    </nav>
 
-    <main class="popup-body">
-      <section class="card">
-        <div class="row">
-          <div class="row-text">
-            <span class="row-title">Board Overlay</span>
-            <span class="row-desc">Arrows, destination tints &amp; badges</span>
+    <!-- Scrollable Content -->
+    <main class="content">
+      <!-- ANALYZE TAB -->
+      <section id="page-Analyze" class="page active">
+        <div class="ctrl-row">
+          <button id="ai-btn" class="btn">AI: ON</button>
+          <button id="side-btn" class="btn">SIDE: WHITE</button>
+          <button id="mode-btn" class="btn">MODE: BLITZ</button>
+          <button id="auto-btn" class="btn">AUTO: OFF</button>
+        </div>
+
+        <div id="opening-lbl" class="opening-line">Opening: waiting for Chess.com / Lichess board</div>
+
+        <div class="panel">
+          <div class="eval-head">
+            <span class="eval-title">POSITION EVALUATION</span>
+            <span id="win-pct-lbl" class="win-pct">W 50% | B 50%</span>
+            <span id="eval-text" class="eval-val">EQUAL</span>
           </div>
-          <label class="switch">
-            <input type="checkbox" id="overlay-toggle" checked />
-            <span class="slider"></span>
-          </label>
-        </div>
-
-        <div class="row">
-          <div class="row-text">
-            <span class="row-title">Live Review</span>
-            <span class="row-desc">Move grades + Brilliant / Great anims</span>
+          <div class="eval-bar">
+            <div id="eval-fill" class="eval-fill" style="width: 50%"></div>
+            <div id="eval-marker" class="eval-marker" style="left: 50%"></div>
           </div>
-          <label class="switch">
-            <input type="checkbox" id="live-review-toggle" checked />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </section>
-
-      <section class="card card-grid">
-        <div class="field">
-          <label for="mode-select">Engine Mode</label>
-          <select id="mode-select" class="select-input">
-            <option value="Instant">Instant (Fast)</option>
-            <option value="Blitz">Blitz (Balanced)</option>
-            <option value="Deep">Deep (Grandmaster)</option>
-          </select>
         </div>
 
-        <div class="field">
-          <label for="style-select">Playing Style</label>
-          <select id="style-select" class="select-input">
-            <option value="Normal">Normal</option>
-            <option value="Aggressive">Aggressive</option>
-            <option value="Defensive">Defensive</option>
-            <option value="Passive">Passive</option>
-            <option value="Tal">Tal</option>
-            <option value="Kasparov">Kasparov</option>
-            <option value="Fischer">Fischer</option>
-            <option value="Morphy">Morphy</option>
-            <option value="Karpov">Karpov</option>
-            <option value="Petrosian">Petrosian</option>
-            <option value="Capablanca">Capablanca</option>
-            <option value="Carlsen">Carlsen</option>
-            <option value="Alien">Alien</option>
-          </select>
-        </div>
-
-        <div class="field">
-          <label for="elo-select">ELO Skill</label>
-          <select id="elo-select" class="select-input">
-            <option value="Full">Full Strength</option>
-            <option value="Expert">Expert (2200+)</option>
-            <option value="Advanced">Advanced (~1800)</option>
-            <option value="Intermediate">Intermediate (~1400)</option>
-            <option value="Casual">Casual (~1000)</option>
-            <option value="Beginner">Beginner (~600)</option>
-          </select>
-        </div>
-
-        <div class="field">
-          <label for="fairplay-select">FairPlay Pacing</label>
-          <select id="fairplay-select" class="select-input">
-            <option value="Off">Off (Max Speed)</option>
-            <option value="Balanced">Balanced</option>
-            <option value="Strict">Strict</option>
-          </select>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="row">
-          <div class="row-text">
-            <span class="row-title">Autoplay Execution</span>
-            <span class="row-desc">Automatically play Claude's top move</span>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="autoplay-toggle" />
-            <span class="slider"></span>
-          </label>
-        </div>
-
-        <div id="autoplay-controls" class="autoplay-controls">
-          <div class="row compact">
-            <div class="row-text">
-              <span class="row-title">Delay Mode</span>
-              <span class="row-desc">Range jitter vs fixed timer</span>
+        <div class="panel">
+          <div class="best-top">
+            <div>
+              <div id="best-badge" class="best-badge">
+                <span class="calc-dot"></span>
+                <span id="best-badge-txt">READY</span>
+              </div>
+              <div id="best-move-txt" class="best-move-main">-- → --</div>
             </div>
+            <div id="best-san-txt" class="best-san">--</div>
+          </div>
+          <div id="expected-reply-txt" class="expected-reply">Expected reply: --</div>
+        </div>
+
+        <div class="section-micro">TOP 3 CHOICES — click one to preview it</div>
+        <button class="move-row first-idle" data-cand="0">1. Waiting for analysis...</button>
+        <button class="move-row" data-cand="1">2. Waiting for analysis...</button>
+        <button class="move-row" data-cand="2">3. Waiting for analysis...</button>
+
+        <div class="live-strip">
+          <div id="live-badge" class="live-badge">LIVE</div>
+          <div id="live-info" class="live-info">Live Review: waiting for moves...</div>
+        </div>
+
+        <button id="analyze-btn" class="analyze-btn">ANALYZE LIVE BOARD</button>
+      </section>
+
+      <!-- THREATS TAB -->
+      <section id="page-Threats" class="page">
+        <div class="section-micro hdr-white">TACTICAL THREAT SCANNER</div>
+        <div class="panel">
+          <div id="check-status-lbl" class="check-status">King status: waiting for scan</div>
+        </div>
+        <div class="threats-grid">
+          <div class="panel threat-box">
+            <div class="threat-title red">HANGING PIECES</div>
+            <div id="hang-body" class="threat-body">No scan yet.</div>
+          </div>
+          <div class="panel threat-box">
+            <div class="threat-title gold">UNDER ATTACK</div>
+            <div id="atk-body" class="threat-body">No scan yet.</div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="threat-title green">BEST AVAILABLE CAPTURE</div>
+          <div id="cap-body" class="cap-body">No scan yet.</div>
+        </div>
+        <div class="panel">
+          <div class="threat-title blue">VALUABLE ENEMY TARGETS</div>
+          <div id="tgt-body" class="threat-body">No scan yet.</div>
+        </div>
+      </section>
+
+      <!-- REVIEW TAB -->
+      <section id="page-Review" class="page">
+        <div class="review-top">
+          <button id="rev-start-btn" class="btn coral-bg">REVIEW GAME</button>
+          <button id="rev-src-btn" class="btn blue-bg">ENGINE: AUTO (SF/LI)</button>
+          <button id="rev-live-btn" class="btn green-bg">LIVE: ON</button>
+        </div>
+
+        <div id="rev-status-lbl" class="opening-line">Finish or play a game, then press REVIEW GAME.</div>
+
+        <div class="panel">
+          <div id="rev-acc-lbl" class="rev-acc">White Accuracy: --%   •   Black Accuracy: --%</div>
+          <div id="rev-counts-lbl" class="rev-counts">!! 0  •  ! 0  •  ★ 0  •  ?! 0  •  ? 0  •  ?? 0</div>
+        </div>
+
+        <div class="panel">
+          <div class="best-top">
+            <div id="rev-move-title" class="rev-move-title">Starting Position</div>
+            <div id="rev-cls-pill" class="cls-pill">START</div>
+          </div>
+          <div id="rev-eval-lbl" class="rev-eval">Eval: +0.00   •   Drop: 0.0%   •   Best: --</div>
+          <div id="rev-src-line" class="rev-src">Engine: Ready   •   Step with &gt; or move list</div>
+        </div>
+
+        <div class="review-nav">
+          <button id="rev-first-btn" class="btn nav-bg">|&lt;</button>
+          <button id="rev-prev-btn" class="btn nav-bg">&lt;</button>
+          <div id="rev-ply-lbl" class="ply-counter">Ply 0 / 0</div>
+          <button id="rev-next-btn" class="btn nav-bg">&gt;</button>
+          <button id="rev-last-btn" class="btn nav-bg">&gt;|</button>
+        </div>
+
+        <div class="panel">
+          <div id="rev-moves-scroll" class="review-list"></div>
+        </div>
+      </section>
+
+      <!-- SETTINGS TAB -->
+      <section id="page-Settings" class="page">
+        <div class="section-micro hdr-white">HUB SETTINGS</div>
+        <div class="panel settings-grid">
+          <button id="set-side-btn" class="btn settings-btn span-2">PLAYING COLOR: WHITE</button>
+          <button id="set-mode-btn" class="btn settings-btn">MODE: BLITZ</button>
+          <button id="set-style-btn" class="btn settings-btn">STYLE: NORMAL</button>
+          <button id="set-auto-btn" class="btn settings-btn">AUTO: OFF</button>
+          <button id="set-elo-btn" class="btn settings-btn">ELO SKILL: FULL</button>
+          <button id="set-hl-btn" class="btn settings-btn">SQUARE HIGHLIGHTS: ON</button>
+          <button id="set-arrow-btn" class="btn settings-btn">MOVE ARROW: ON</button>
+          <button id="set-multi-arrow-btn" class="btn settings-btn">TOP 3 ARROWS: OFF</button>
+          <button id="set-reset-win-btn" class="btn settings-btn">RESET HUD WINDOW</button>
+          <button id="set-best-only-btn" class="btn settings-btn">BEST MOVE ONLY: OFF</button>
+          <button id="set-ponder-btn" class="btn settings-btn">PONDER: OFF</button>
+          <button id="set-premove-btn" class="btn settings-btn">PREMOVE: needs Ponder</button>
+          <button id="set-new-game-btn" class="btn settings-btn">NEW GAME (CLEAR MEMORY)</button>
+          <button id="set-copy-log-btn" class="btn settings-btn">COPY GAME LOG</button>
+          <button id="set-clear-log-btn" class="btn settings-btn">CLEAR GAME LOG</button>
+          <button id="set-fairplay-btn" class="btn settings-btn">FAIR PLAY: OFF</button>
+          <button id="set-gambit-any-btn" class="btn settings-btn">GAMBITS (ANY STYLE): ON</button>
+          <button id="set-rev-src-btn" class="btn settings-btn">REVIEW: AUTO (SF/LI)</button>
+          <button id="set-fp-test-btn" class="btn settings-btn">TEST FAIR PLAY</button>
+          <button id="set-live-rev-btn" class="btn settings-btn">LIVE REVIEW: ON</button>
+          <button id="set-overlay-btn" class="btn settings-btn">BOARD OVERLAY: ON</button>
+          <button id="set-hud-btn" class="btn settings-btn">IN-PAGE HUD: ON</button>
+          <button id="set-autoplay-btn" class="btn settings-btn">AUTOPLAY EXECUTION: OFF</button>
+        </div>
+
+        <div id="autoplay-controls" class="panel autoplay-box">
+          <div class="autoplay-head">
+            <span class="section-micro hdr-white">AUTOPLAY TIMING (ONLY ACTIVE WHEN AUTOPLAY IS ON)</span>
             <select id="delay-mode-select" class="select-mini">
               <option value="range">Range</option>
               <option value="fixed">Fixed</option>
             </select>
           </div>
 
-          <div class="row compact" id="variation-row">
-            <div class="row-text">
-              <span class="row-title">Time Variation</span>
-              <span class="row-desc">Natural random jitter</span>
-            </div>
-            <label class="switch">
+          <div id="variation-row" class="variation-row">
+            <span>Natural Time Variation</span>
+            <label class="mini-switch">
               <input type="checkbox" id="variation-toggle" checked />
-              <span class="slider"></span>
+              <span class="mini-slider"></span>
             </label>
           </div>
 
@@ -156,15 +213,25 @@
             </div>
           </div>
         </div>
+
+        <div class="panel mode-info">
+          CLAUDE 6 ENGINE • ProbCut + History Leaf Pruning + 32K Incremental Pawn Hash + Precomputed Tables<br>
+          INSTANT / BLITZ / DEEP • high-NPS iterative deepening with Grandmaster depth<br>
+          STYLE • 13 styles (Normal + all styles can play gambits when enabled)<br>
+          FAIR PLAY • advisory-only natural think pacing + bounded candidate variance (Off = max strength)<br>
+          PREMOVE • advisory red dashed arrow + post-reply safety check (only auto-plays if Autoplay is ON)<br>
+          BOOK • 212 named opening lines incl. Alien, Martian, Danish, Halloween &amp; Englund gambits
+        </div>
       </section>
     </main>
 
-    <footer class="popup-footer">
-      <div class="health-pill">
+    <!-- Footer -->
+    <footer class="footer">
+      <div class="footer-left">
         <span id="health-dot" class="dot warn"></span>
-        <span id="health-text">Checking active tab...</span>
+        <div id="footer-status" class="footer-status">Checking active Chess.com / Lichess tab...</div>
       </div>
-      <span id="status-pill" class="status-tag">READY</span>
+      <button id="copy-log-footer-btn" class="btn copy-log-btn">COPY LOG</button>
     </footer>
   </div>
   <script src="popup.js"></script>
