@@ -1,0 +1,1465 @@
+// Claude 5 (Claude 6 Gemini Edition) — Content Orchestrator
+// Coordinates DOM Adapter, Search Web Worker (+ CSP fallback), Threat Scanner,
+// FairPlay Pacing, Ponder/Premove Execution, Autoplay, Live/Post-Game Review & Cockpit HUD
+(function () {
+  "use strict";
+
+  const C1 = globalThis.Claude1;
+  const Core = globalThis.ClaudeCore;
+  const Adapter = globalThis.ClaudeSiteAdapter;
+  const Overlay = globalThis.ClaudeOverlay;
+  const HUD = globalThis.ClaudeHUD;
+
+  if (!C1 || !Core || !Adapter || !Overlay || !HUD) return;
+  if (globalThis.__claude5Initialized) return;
+  globalThis.__claude5Initialized = true;
+
+  const STYLES_ORDER = (C1.STYLES && C1.STYLES.slice()) || [
+    "Normal", "Aggressive", "Defensive", "Passive",
+    "Tal", "Kasparov", "Fischer", "Morphy",
+    "Karpov", "Petrosian", "Capablanca", "Carlsen", "Alien",
+  ];
+
+  const DEFAULT_SETTINGS = {
+    enabled: true,
+    overlayEnabled: true,
+    hudVisible: true,
+    autoAnalyze: true,
+    engineMode: "Blitz",
+    style: "Normal",
+    eloSkill: "Full",
+    fairPlay: "Off",
+    sideMode: "auto",
+    selectedSide: "white",
+    highlightsEnabled: true,
+    arrowEnabled: true,
+    multiArrowEnabled: false,
+    bestMoveOnly: false,
+    ponderEnabled: false,
+    premoveEnabled: false,
+    allowGambitsAnyStyle: true,
+    reviewSource: "Auto",
+    liveReviewEnabled: true,
+    autoplayEnabled: false,
+    autoplayDelayMode: "range",
+    autoplayVariation: true,
+    autoplayMinDelay: 500,
+    autoplayMaxDelay: 2000,
+    autoplayFixedDelay: 1000,
+  };
+
+  let cfg = Object.assign({}, DEFAULT_SETTINGS);
+  let lastSnap = null;
+  let lastSessionId = "";
+  let lastFen = "";
+  let lastPly = -1;
+  let lastAutoSig = "";
+  let lastRectSig = "";
+  let activeTab = "Analyze";
+
+  // Deterministic Move Decision State (arrows ONLY update on committed decisions)
+  let committedAnalysis = null; // { fen, turn, candidates, previewIndex, info, committed: true }
+  let calculatingState = { active: false, fen: "", depth: 0, serial: 0 };
+
+  // Ponder & Premove state
+  let ponderState = {
+    fenRequested: "",
+    plans: {},
+    premove: null,       // shown visually on opponent turn
+    activePremove: null, // armed for turn arrival execution/validation
+  };
+
+  // Execution lock & idempotency guard against duplicate move submissions
+  let executionLock = { active: false, fen: "", ply: -1, uci: "", untilMs: 0 };
+  const submittedMoveKeys = new Set();
+
+  // Autoplay scheduling
+  let autoplayTimer = null;
+  let autoplayKey = "";
+
+  // Live & Post-Game Review state
+  let liveReviewState = {
+    lastEvaluatedPly: 0,
+    recs: [],
+    lastAnimatedPly: 0,
+    inFlightPly: 0,
+    evalCache: new Map(), // `${fen}|${pref}` -> { d0, secondWhiteCp, backendLabel }
+    localRawCache: new Map(), // fen -> { primary, secondWhiteCp }
+  };
+
+  let reviewToken = 0;
+  let activeReviewBatchId = null;
+  let reviewState = {
+    reviewing: false,
+    cancelFlag: false,
+    moves: [],
+    sans: [],
+    fens: [],
+    legalCounts: [],
+    plies: [],
+    viewPly: 0,
+    myColor: 1,
+    backendUsed: "Ready",
+    progressText: "Finish or play a game, then press REVIEW GAME.",
+  };
+
+  // Timestamped Game Log (max 600 entries)
+  const gameLog = [];
+  function addLog(tag, msg) {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    gameLog.push(`[${hh}:${mm}:${ss}] [${tag}] ${msg}`);
+    if (gameLog.length > 600) gameLog.shift();
+  }
+
+  function saveSettings(patch) {
+    cfg = Object.assign({}, cfg, patch || {});
+    Core.FairPlay.mode = cfg.fairPlay;
+    reviewState.myColor = cfg.selectedSide === "black" ? -1 : 1;
+    try {
+      chrome.storage.local.set({ claudeSettings: cfg });
+    } catch (_) {}
+    HUD.syncSettingsUI(cfg);
+    renderCurrentOverlay(false);
+  }
+
+  // ==========================================================================
+  // Dedicated Search Worker Client with Transparent CSP Fallback + Batch Cancel
+  // ==========================================================================
+  function createWorkerClient() {
+    let worker = null;
+    let blobUrl = null;
+    let workerBroken = false;
+    let nextId = 1;
+    const pending = new Map();
+    const cancelledFallbackBatches = new Set();
+
+    function initWorker() {
+      if (worker || workerBroken) return worker;
+      try {
+        const urls = [
+          chrome.runtime.getURL("engine/opening-book-data.js"),
+          chrome.runtime.getURL("engine/claude-engine.js"),
+          chrome.runtime.getURL("engine/claude-core.js"),
+          chrome.runtime.getURL("engine/worker.js"),
+        ];
+        const bootstrap = `importScripts(${urls.map((u) => JSON.stringify(u)).join(",")});`;
+        const blob = new Blob([bootstrap], { type: "application/javascript" });
+        blobUrl = URL.createObjectURL(blob);
+        worker = new Worker(blobUrl);
+
+        worker.onmessage = (e) => {
+          const msg = e && e.data;
+          if (!msg || !msg.id) return;
+          const entry = pending.get(msg.id);
+          if (!entry) return;
+          if (msg.type === "progress") {
+            if (entry.onProgress) entry.onProgress(msg.data);
+          } else if (msg.type === "result") {
+            pending.delete(msg.id);
+            entry.resolve(msg.data);
+          } else if (msg.type === "error") {
+            pending.delete(msg.id);
+            entry.reject(new Error(msg.error || "Worker error"));
+          }
+        };
+
+        worker.onerror = () => {
+          workerBroken = true;
+          const entries = Array.from(pending.values());
+          pending.clear();
+          try { worker.terminate(); } catch (_) {}
+          worker = null;
+          if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} blobUrl = null; }
+          for (const entry of entries) {
+            runDirectFallback(entry.id, entry.type, entry.payload, entry.onProgress).then(entry.resolve, entry.reject);
+          }
+        };
+      } catch (_) {
+        workerBroken = true;
+        worker = null;
+      }
+      return worker;
+    }
+
+    function runDirectFallback(id, type, payload, onProgress) {
+      return new Promise((resolve, reject) => {
+        setTimeout(() => {
+          try {
+            if (type === "analyze") {
+              resolve(Core.analyzePosition(Object.assign({}, payload || {}, { onProgress })));
+            } else if (type === "ponder") {
+              resolve(Core.computePonderPremove(payload.fenOpponentTurn, payload.selectedSide, payload.options || {}));
+            } else if (type === "revalidate") {
+              resolve(Core.revalidatePremove(payload.fen, payload.premoveUci, payload.selectedSide));
+            } else if (type === "reviewLocal") {
+              resolve(Core.ReviewHelpers.localEvalPosition(payload.fen, payload.onlyMoves || null, payload.evalOpts || { fast: true }));
+            } else if (type === "reviewBatch") {
+              const res = Core.ReviewHelpers.evalGameBatch(
+                payload || {},
+                (prog) => onProgress && onProgress(prog),
+                () => cancelledFallbackBatches.has(id)
+              );
+              cancelledFallbackBatches.delete(id);
+              resolve(res);
+            } else if (type === "cancelBatch") {
+              if (payload && payload.batchId != null) cancelledFallbackBatches.add(payload.batchId);
+              resolve({ ok: true });
+            } else if (type === "clearHash") {
+              C1.clearHash();
+              resolve({ ok: true });
+            } else if (type === "selfTest") {
+              resolve(Core.FairPlay.runSelfTest());
+            } else {
+              reject(new Error("Unknown fallback task: " + type));
+            }
+          } catch (err) {
+            reject(err);
+          }
+        }, 4);
+      });
+    }
+
+    function call(type, payload, onProgress) {
+      const id = nextId++;
+      const w = initWorker();
+      if (!w || workerBroken) {
+        return { id, promise: runDirectFallback(id, type, payload, onProgress) };
+      }
+      const promise = new Promise((resolve, reject) => {
+        pending.set(id, { id, resolve, reject, onProgress, type, payload });
+        try {
+          w.postMessage({ id, type, payload });
+        } catch (_) {
+          pending.delete(id);
+          workerBroken = true;
+          runDirectFallback(id, type, payload, onProgress).then(resolve, reject);
+        }
+      });
+      return { id, promise };
+    }
+
+    function request(type, payload, onProgress) {
+      return call(type, payload, onProgress).promise;
+    }
+
+    function cancelBatch(batchId) {
+      if (batchId == null) return;
+      cancelledFallbackBatches.add(batchId);
+      if (worker && !workerBroken) {
+        try { worker.postMessage({ id: nextId++, type: "cancelBatch", payload: { batchId } }); } catch (_) {}
+      }
+    }
+
+    return { call, request, cancelBatch };
+  }
+
+  const workerClient = createWorkerClient();
+  let analyzeSerial = 0;
+  let ponderSerial = 0;
+  let premoveSerial = 0;
+
+  // ==========================================================================
+  // Cloud / Local Evaluation Helper (with caching & fast fallback)
+  // ==========================================================================
+  function sendBgMessage(msg) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(msg, (resp) => {
+          if (chrome.runtime.lastError) resolve({ ok: false });
+          else resolve(resp || { ok: false });
+        });
+      } catch (_) {
+        resolve({ ok: false });
+      }
+    });
+  }
+
+  async function evaluateFenCloud(fen, sourcePref) {
+    const cacheKey = `${fen}|${sourcePref}`;
+    if (liveReviewState.evalCache.has(cacheKey)) {
+      return liveReviewState.evalCache.get(cacheKey);
+    }
+
+    const tryStockfish = async () => {
+      const r = await sendBgMessage({
+        type: "CLAUDE_API_FETCH",
+        payload: { backend: "stockfish", fen },
+      });
+      if (!r || !r.ok || !r.data) return null;
+      const d = r.data;
+      if (d.move || d.continuation || d.bestmove) {
+        const bestUci = String(d.move || (d.bestmove ? String(d.bestmove).split(" ")[1] : "") || "").toLowerCase();
+        const primary = {
+          move: bestUci,
+          mate: d.mate != null ? Number(d.mate) : undefined,
+          centipawns: d.centipawns != null ? Number(d.centipawns) : (typeof d.evaluation === "number" ? Math.round(d.evaluation * 100) : undefined),
+          eval: typeof d.eval === "number" ? d.eval : undefined,
+          pv: typeof d.continuation === "string" ? d.continuation.split(" ") : (Array.isArray(d.continuationArr) ? d.continuationArr : [bestUci]),
+          source: r.provider || "Stockfish API",
+        };
+        return { d0: primary, secondWhiteCp: null, backendLabel: r.provider || "Stockfish API" };
+      }
+      return null;
+    };
+
+    const tryLichess = async () => {
+      const r = await sendBgMessage({
+        type: "CLAUDE_API_FETCH",
+        payload: { backend: "lichess", fen },
+      });
+      if (!r || !r.ok || !r.data || !Array.isArray(r.data.pvs) || !r.data.pvs[0]) return null;
+      const pv0 = r.data.pvs[0];
+      const pv1 = r.data.pvs[1];
+      const toApi = (pv) => {
+        const movesArr = String(pv.moves || "").split(/\s+/).filter(Boolean);
+        return {
+          move: (movesArr[0] || "").toLowerCase(),
+          mate: pv.mate != null ? Number(pv.mate) : undefined,
+          centipawns: pv.cp != null ? Number(pv.cp) : undefined,
+          pv: movesArr,
+          source: "Lichess Cloud",
+        };
+      };
+      const primary = toApi(pv0);
+      const secondWhiteCp = pv1 ? Core.ReviewHelpers.apiDataToWhiteScore(toApi(pv1)) : null;
+      return { d0: primary, secondWhiteCp, backendLabel: "Lichess Cloud" };
+    };
+
+    let result = null;
+    if (sourcePref === "Stockfish") result = await tryStockfish();
+    else if (sourcePref === "Lichess") result = await tryLichess();
+    else if (sourcePref === "Auto") result = (await tryStockfish()) || (await tryLichess());
+
+    if (result) {
+      if (liveReviewState.evalCache.size > 400) liveReviewState.evalCache.clear();
+      liveReviewState.evalCache.set(cacheKey, result);
+    }
+    return result;
+  }
+
+  async function evaluateFenForReview(fen, sourcePref, onlyMoves) {
+    const pref = sourcePref || "Auto";
+    const cacheKey = `${fen}|${pref}|${onlyMoves ? onlyMoves.join(",") : ""}`;
+    if (liveReviewState.evalCache.has(cacheKey)) {
+      return liveReviewState.evalCache.get(cacheKey);
+    }
+
+    let result = null;
+    if (!onlyMoves && pref !== "Local") {
+      result = await evaluateFenCloud(fen, pref);
+    }
+    if (!result) {
+      if (!onlyMoves && liveReviewState.localRawCache.has(fen)) {
+        const raw = liveReviewState.localRawCache.get(fen);
+        result = { d0: raw.primary, secondWhiteCp: raw.secondWhiteCp, backendLabel: "Claude 6.0 Local" };
+      } else {
+        const local = await workerClient.request("reviewLocal", { fen, onlyMoves: onlyMoves || null, evalOpts: { fast: true } });
+        if (local && local.primary) {
+          if (!onlyMoves) {
+            if (liveReviewState.localRawCache.size > 400) liveReviewState.localRawCache.clear();
+            liveReviewState.localRawCache.set(fen, local);
+          }
+          result = { d0: local.primary, secondWhiteCp: local.secondWhiteCp, backendLabel: "Claude 6.0 Local" };
+        }
+      }
+    }
+
+    if (result) {
+      if (liveReviewState.evalCache.size > 400) liveReviewState.evalCache.clear();
+      liveReviewState.evalCache.set(cacheKey, result);
+    }
+    return result;
+  }
+
+  // ==========================================================================
+  // Safe Locked Move Execution & Autoplay Scheduler (Zero Duplicate Moves)
+  // ==========================================================================
+  function cancelAutoplay() {
+    if (autoplayTimer) {
+      clearTimeout(autoplayTimer);
+      autoplayTimer = null;
+    }
+    autoplayKey = "";
+  }
+
+  function dispatchMoveLocked(uci, snap, tag, onDone) {
+    if (!uci || !snap || !Adapter) return false;
+    if (snap.nativePremove) {
+      addLog(tag || "MOVE", `Deferred ${uci} — native board premove already present.`);
+      return false;
+    }
+
+    const now = Date.now();
+    if (executionLock.active && now < executionLock.untilMs) {
+      addLog(tag || "MOVE", `Blocked ${uci} — move execution already in flight (${executionLock.uci}).`);
+      return false;
+    }
+
+    const moveKey = `${snap.fen}|${snap.ply}`;
+    if (submittedMoveKeys.has(moveKey)) {
+      addLog(tag || "MOVE", `Blocked duplicate ${uci} for ply ${snap.ply}.`);
+      return false;
+    }
+
+    const stateObj = Core.fenToBoardState(snap.fen);
+    const legal = C1.legalMoves(snap.fen) || [];
+    const normUci = stateObj ? Core.normalizeCastlingUci(stateObj.board, cfg.selectedSide, uci) : String(uci).toLowerCase();
+    const execUci = legal.includes(normUci) ? normUci : (legal.includes(uci.toLowerCase()) ? uci.toLowerCase() : null);
+    if (!execUci) {
+      addLog(tag || "MOVE", `Cancelled ${uci} — not legal in current FEN.`);
+      return false;
+    }
+
+    if (submittedMoveKeys.size > 120) submittedMoveKeys.clear();
+    submittedMoveKeys.add(moveKey);
+
+    executionLock = {
+      active: true,
+      fen: snap.fen,
+      ply: snap.ply,
+      uci: execUci,
+      untilMs: now + 900,
+    };
+
+    const started = Adapter.executeMove(execUci, snap, (ok) => {
+      if (executionLock.fen === snap.fen && executionLock.ply === snap.ply) {
+        executionLock.active = false;
+        executionLock.untilMs = 0;
+      }
+      if (onDone) onDone(ok);
+    });
+
+    if (!started) {
+      submittedMoveKeys.delete(moveKey);
+      executionLock.active = false;
+      executionLock.untilMs = 0;
+    }
+    return started;
+  }
+
+  function computeAutoplayDelayMs(info) {
+    let baseMs;
+    if (cfg.autoplayDelayMode === "range" && cfg.autoplayVariation !== false) {
+      const minMs = Math.max(80, Number(cfg.autoplayMinDelay) || 500);
+      const maxMs = Math.max(minMs, Number(cfg.autoplayMaxDelay) || 2000);
+      baseMs = minMs + Math.random() * (maxMs - minMs);
+    } else {
+      baseMs = Math.max(80, Number(cfg.autoplayFixedDelay) || 1000);
+    }
+
+    if (cfg.fairPlay !== "Off" && info && typeof info.fairPlayDelaySec === "number" && info.fairPlayDelaySec > 0) {
+      baseMs = Math.max(baseMs, info.fairPlayDelaySec * 1000);
+    }
+
+    if (lastSnap) {
+      const myClk = cfg.selectedSide === "white" ? lastSnap.whiteClock : lastSnap.blackClock;
+      if (typeof myClk === "number" && myClk > 0 && myClk < 8) {
+        baseMs = Math.min(baseMs, 220);
+      }
+    }
+    return Math.round(baseMs);
+  }
+
+  function maybeScheduleAutoplay(fen, ply, candidates, info) {
+    if (!cfg.enabled || !cfg.autoplayEnabled || !lastSnap) return;
+    if (lastSnap.over || lastSnap.viewPly !== null) return;
+    if (lastSnap.turn !== cfg.selectedSide) return;
+    if (!committedAnalysis || !committedAnalysis.committed || committedAnalysis.fen !== fen) return;
+    if (!candidates || candidates.length === 0) return;
+
+    const chosen = candidates[0];
+    if (!chosen || !chosen.uci) return;
+
+    const key = `${fen}|${ply}|${chosen.uci}`;
+    if (autoplayKey === key && autoplayTimer) return;
+    if (submittedMoveKeys.has(`${fen}|${ply}`)) return;
+
+    cancelAutoplay();
+    autoplayKey = key;
+
+    const delayMs = computeAutoplayDelayMs(info);
+    HUD.setStatus(`Autoplay playing ${chosen.san} in ${(delayMs / 1000).toFixed(2)}s...`, Core.THEME.accent2);
+
+    autoplayTimer = setTimeout(() => {
+      autoplayTimer = null;
+      const fresh = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null);
+      if (!fresh || !cfg.enabled || !cfg.autoplayEnabled) return;
+      if (fresh.fen !== fen || fresh.ply !== ply || fresh.turn !== cfg.selectedSide || fresh.over || fresh.viewPly !== null || fresh.dragging) {
+        addLog("AUTOPLAY", `Aborted ${chosen.san} — board changed before execution`);
+        return;
+      }
+      const ok = dispatchMoveLocked(chosen.uci, fresh, "AUTOPLAY", () => {
+        HUD.setStatus(`Autoplay moved ${chosen.san}`, Core.THEME.success);
+      });
+      if (ok) {
+        addLog("AUTOPLAY", `Executed ${chosen.san} (${chosen.uci}) in ${delayMs}ms`);
+      }
+    }, delayMs);
+  }
+
+  // ==========================================================================
+  // Deterministic Analysis & Ponder/Premove Pipeline
+  // ==========================================================================
+  async function runAnalysis(manual = false) {
+    const snap = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null) || lastSnap;
+    if (!snap) {
+      HUD.setStatus("No active Chess.com or Lichess board found.", Core.THEME.warning);
+      return;
+    }
+    if (!cfg.enabled) {
+      HUD.setStatus("Engine AI is currently OFF (toggle AI: ON).", Core.THEME.warning);
+      return;
+    }
+    if (snap.over) {
+      HUD.setStatus("Game over detected.", Core.THEME.muted);
+      return;
+    }
+    if (snap.turn !== cfg.selectedSide && !manual) return;
+
+    const targetFen = snap.fen;
+    const targetPly = snap.ply;
+    const mySerial = ++analyzeSerial;
+    const myClock = cfg.selectedSide === "white" ? snap.whiteClock : snap.blackClock;
+    const hasCommittedSameFen = !!(committedAnalysis && committedAnalysis.committed && committedAnalysis.fen === targetFen);
+
+    calculatingState = { active: true, fen: targetFen, depth: 0, serial: mySerial };
+    HUD.setCalculatingState({ calculating: true, depth: 0, keepCommitted: hasCommittedSameFen });
+    HUD.setStatus(`Calculating ${cfg.engineMode} (${cfg.style})...`, Core.THEME.accent2);
+
+    try {
+      const res = await workerClient.request("analyze", {
+        fen: targetFen,
+        side: cfg.selectedSide,
+        mode: cfg.engineMode,
+        style: cfg.style,
+        eloSkill: cfg.eloSkill,
+        fairPlay: cfg.fairPlay,
+        allowGambitsAnyStyle: cfg.allowGambitsAnyStyle,
+        bestMoveOnly: cfg.bestMoveOnly,
+        myClock,
+        ply: targetPly,
+        useBook: true,
+        alienGambits: true,
+      }, (snapProg) => {
+        // Strictly ignore stale worker callbacks; NEVER switch arrows mid-search
+        if (mySerial !== analyzeSerial) return;
+        if (!lastSnap || lastSnap.fen !== targetFen) return;
+        const d = (snapProg && snapProg.depth) || 0;
+        calculatingState.depth = d;
+        HUD.setCalculatingState({
+          calculating: true,
+          depth: d,
+          keepCommitted: !!(committedAnalysis && committedAnalysis.committed && committedAnalysis.fen === targetFen),
+        });
+      });
+
+      // Strictly discard stale search completions from older FENs or superseded requests
+      if (mySerial !== analyzeSerial) return;
+      if (!lastSnap || lastSnap.fen !== targetFen) return;
+
+      calculatingState.active = false;
+      if (!res || res.error) {
+        HUD.setCalculatingState({ calculating: false });
+        HUD.setStatus(res && res.error ? res.error : "Analysis error", Core.THEME.danger);
+        return;
+      }
+
+      // Single atomic commit of finalized decision for targetFen
+      committedAnalysis = {
+        fen: targetFen,
+        turn: snap.turn,
+        candidates: res.candidates || [],
+        previewIndex: 0,
+        info: res.info || {},
+        committed: true,
+      };
+
+      HUD.setCalculatingState({ calculating: false });
+      HUD.updateCandidates({
+        candidates: committedAnalysis.candidates,
+        previewIndex: 0,
+        selectedSide: cfg.selectedSide,
+        info: committedAnalysis.info,
+        thinking: false,
+        committed: true,
+      });
+      if (res.threats) HUD.updateThreats(res.threats, cfg.selectedSide);
+      if (res.info && res.info.opening) HUD.setOpening(res.info.opening);
+
+      const top = committedAnalysis.candidates[0];
+      const info = committedAnalysis.info;
+      const npsTxt = info.nps ? ` • ${Math.round(info.nps / 1000)}k NPS` : "";
+      const fpTxt = info.fairPlayHumanized ? " • FairPlay varied" : "";
+      const eloTxt = (cfg.eloSkill !== "Full") ? ` • ELO ${cfg.eloSkill}` : "";
+      const bookTxt = info.book ? "Book move" : `Depth ${info.depth || 0}${npsTxt}`;
+      const statusMsg = top
+        ? `FINALIZED: ${top.san} (${top.display}) • ${bookTxt}${eloTxt}${fpTxt}`
+        : "No legal moves available.";
+
+      HUD.setStatus(statusMsg, top ? Core.THEME.success : Core.THEME.warning);
+      if (top) {
+        addLog("FINALIZED", `Ply ${targetPly} (${cfg.selectedSide}): ${top.san} [${top.uci}] score=${Core.formatScoreCompact(top.score, cfg.selectedSide)} (${bookTxt})`);
+      }
+
+      renderCurrentOverlay(false);
+      maybeScheduleAutoplay(targetFen, targetPly, committedAnalysis.candidates, committedAnalysis.info);
+    } catch (err) {
+      if (mySerial !== analyzeSerial) return;
+      calculatingState.active = false;
+      HUD.setCalculatingState({ calculating: false });
+      HUD.setStatus("Analysis failed: " + String(err && err.message ? err.message : err), Core.THEME.danger);
+    }
+  }
+
+  async function runPonder(fenOpponentTurn) {
+    if (!cfg.enabled || !cfg.ponderEnabled) return;
+    if (ponderState.fenRequested === fenOpponentTurn) return;
+    ponderState.fenRequested = fenOpponentTurn;
+    const myPonder = ++ponderSerial;
+
+    try {
+      const res = await workerClient.request("ponder", {
+        fenOpponentTurn,
+        selectedSide: cfg.selectedSide,
+        options: { style: cfg.style },
+      });
+      if (myPonder !== ponderSerial || !res) return;
+      if (!lastSnap || lastSnap.fen !== fenOpponentTurn || lastSnap.turn === cfg.selectedSide || lastSnap.over) return;
+
+      ponderState.plans = res.plans || {};
+      const pm = (cfg.premoveEnabled && cfg.ponderEnabled && res.premove)
+        ? Object.assign({}, res.premove, { originFen: fenOpponentTurn })
+        : null;
+      ponderState.premove = pm;
+      ponderState.activePremove = pm;
+      if (pm) {
+        addLog("PONDER", `Armed premove ${pm.uci} (${pm.confidence}% consensus)`);
+      }
+      renderCurrentOverlay(false);
+    } catch (_) {}
+  }
+
+  async function handleArrivalPremove(snap, queuedPremove) {
+    const myPmSerial = ++premoveSerial;
+    const uci = queuedPremove.uci;
+    const targetFen = snap.fen;
+
+    if (snap.nativePremove) {
+      addLog("PREMOVE", `Skipped ${uci} — native ${snap.site} premove detected.`);
+      if (cfg.autoAnalyze) {
+        lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
+        runAnalysis(false);
+      }
+      return;
+    }
+
+    const legal = C1.legalMoves(targetFen) || [];
+    const stObj = Core.fenToBoardState(targetFen);
+    const normUci = stObj ? Core.normalizeCastlingUci(stObj.board, cfg.selectedSide, uci) : String(uci).toLowerCase();
+    const isLegal = legal.includes(normUci) || legal.includes(uci.toLowerCase());
+
+    if (!isLegal) {
+      HUD.setStatus(`Premove ${uci} CANCELLED — opponent made it illegal.`, Core.THEME.warning);
+      addLog("PREMOVE", `Cancelled illegal premove ${uci}`);
+      if (cfg.autoAnalyze) {
+        lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
+        runAnalysis(false);
+      }
+      return;
+    }
+
+    try {
+      const res = await workerClient.request("revalidate", {
+        fen: targetFen,
+        premoveUci: normUci,
+        selectedSide: cfg.selectedSide,
+      });
+      if (myPmSerial !== premoveSerial || !res) return;
+      if (!lastSnap || lastSnap.fen !== targetFen || lastSnap.turn !== cfg.selectedSide || lastSnap.over) return;
+
+      const color = res.level === "success" ? Core.THEME.success : (res.level === "warning" ? Core.THEME.warning : Core.THEME.danger);
+      HUD.setStatus(res.message, color);
+      addLog("PREMOVE", res.message);
+
+      if (res.status === "safe" && cfg.autoplayEnabled && cfg.enabled && lastSnap.viewPly === null) {
+        const fresh = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null) || lastSnap;
+        if (fresh && fresh.fen === targetFen && fresh.turn === cfg.selectedSide && !fresh.over && !fresh.dragging) {
+          const san = C1.moveToSan(targetFen, normUci) || normUci;
+          const ok = dispatchMoveLocked(normUci, fresh, "PREMOVE", () => {
+            HUD.setStatus(`Premove EXECUTED: ${san}`, Core.THEME.success);
+          });
+          if (ok) {
+            addLog("PREMOVE", `Executed premove ${san} (${normUci}) immediately!`);
+            return;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // If not auto-executed (manual mode or unsafe/caution premove), run/finalize normal analysis
+    if (cfg.autoAnalyze && lastSnap && lastSnap.fen === targetFen && lastSnap.turn === cfg.selectedSide) {
+      lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
+      runAnalysis(false);
+    }
+  }
+
+  // ==========================================================================
+  // Live Review & Optimized Game Review Pipelines
+  // ==========================================================================
+  async function runLiveReviewForPly(snap, ply) {
+    if (!cfg.liveReviewEnabled || !snap || !snap.ucis || snap.ucis.length < ply || ply <= 0) return;
+    if (liveReviewState.inFlightPly === ply) return;
+    liveReviewState.inFlightPly = ply;
+
+    const ucis = snap.ucis.slice(0, ply);
+    const sans = snap.sans.slice(0, ply);
+    const built = Core.ReviewHelpers.buildPositions(snap.startFen, ucis, sans);
+    if (!built || built.fens.length <= ply) {
+      liveReviewState.inFlightPly = 0;
+      return;
+    }
+
+    const fenBefore = built.fens[ply - 1];
+    const fenAfter = built.fens[ply];
+    const legalBefore = built.legalCounts[ply - 1] || 0;
+    const legalAfter = built.legalCounts[ply] || 0;
+    const uci = ucis[ply - 1];
+    const san = built.sans[ply - 1] || uci;
+    const prevRec = ply >= 2 ? liveReviewState.recs[ply - 2] : null;
+
+    HUD.updateLiveReviewStrip(true, null, `Evaluating ${san}...`);
+
+    try {
+      const beforeRes = legalBefore > 1 ? await evaluateFenForReview(fenBefore, cfg.reviewSource, null) : null;
+      const afterRes = (legalBefore > 1 && legalAfter > 0) ? await evaluateFenForReview(fenAfter, cfg.reviewSource, null) : null;
+      const rec = Core.ReviewHelpers.classifyPlyWithEvalData({
+        ply,
+        uci,
+        fenBefore,
+        fenAfter,
+        legalBefore,
+        legalAfter,
+        prevRec,
+        san,
+        d0: beforeRes && beforeRes.d0,
+        d1: afterRes ? afterRes.d0 : null,
+        secondWhiteCp: beforeRes ? beforeRes.secondWhiteCp : null,
+        backendLabel: (beforeRes && beforeRes.backendLabel) || "Claude 6.0 Local",
+      });
+
+      if (rec) {
+        liveReviewState.recs[ply - 1] = rec;
+        liveReviewState.lastEvaluatedPly = Math.max(liveReviewState.lastEvaluatedPly, ply);
+        const clsStyle = Core.CLS_STYLES[rec.cls];
+        const mNum = Math.floor((ply + 1) / 2);
+        const prefix = ply % 2 === 1 ? `${mNum}. ` : `${mNum}... `;
+        const txt = `${prefix}${rec.san} • ${clsStyle ? clsStyle.label : rec.cls} (${Core.ReviewHelpers.formatWhiteEval(rec.evalAfter)})`;
+        HUD.updateLiveReviewStrip(true, rec, txt);
+        addLog("LIVE REVIEW", txt);
+
+        const isNewAnim = ply > liveReviewState.lastAnimatedPly && (rec.cls === "great" || rec.cls === "brilliant");
+        if (isNewAnim) liveReviewState.lastAnimatedPly = ply;
+        renderCurrentOverlay(isNewAnim);
+      }
+    } finally {
+      if (liveReviewState.inFlightPly === ply) liveReviewState.inFlightPly = 0;
+    }
+  }
+
+  function stopActiveReview(statusMsg) {
+    reviewToken++;
+    reviewState.cancelFlag = true;
+    reviewState.reviewing = false;
+    if (activeReviewBatchId != null) {
+      workerClient.cancelBatch(activeReviewBatchId);
+      activeReviewBatchId = null;
+    }
+    if (statusMsg) reviewState.progressText = statusMsg;
+    HUD.updateReviewUI(reviewState);
+  }
+
+  async function startFullGameReview() {
+    if (reviewState.reviewing) {
+      stopActiveReview("Review stopped.");
+      return;
+    }
+
+    const snap = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null) || lastSnap;
+    const ucis = (snap && snap.ucis && snap.ucis.length > 0) ? snap.ucis : reviewState.moves;
+    const sans = (snap && snap.sans && snap.sans.length > 0) ? snap.sans : reviewState.sans;
+    if (!ucis || ucis.length === 0) {
+      reviewState.progressText = "No game moves recorded yet to review.";
+      HUD.updateReviewUI(reviewState);
+      return;
+    }
+
+    const startFen = (snap && snap.startFen) || Core.STD_START_FEN;
+    const built = Core.ReviewHelpers.buildPositions(startFen, ucis, sans);
+    if (!built) {
+      reviewState.progressText = "Could not build move list for review.";
+      HUD.updateReviewUI(reviewState);
+      return;
+    }
+
+    const myToken = ++reviewToken;
+    const total = ucis.length;
+
+    reviewState = {
+      reviewing: true,
+      cancelFlag: false,
+      moves: ucis.slice(),
+      sans: built.sans,
+      fens: built.fens,
+      legalCounts: built.legalCounts,
+      plies: new Array(total).fill(null),
+      viewPly: total,
+      myColor: cfg.selectedSide === "black" ? -1 : 1,
+      backendUsed: Core.ReviewHelpers.sourceDisplayLabel(cfg.reviewSource),
+      progressText: `Reviewing ${total} plies...`,
+    };
+
+    // Pre-seed any moves already graded by Live Review
+    for (let i = 0; i < total; i++) {
+      if (liveReviewState.recs[i] && liveReviewState.recs[i].uci === ucis[i]) {
+        reviewState.plies[i] = liveReviewState.recs[i];
+      }
+    }
+
+    HUD.selectTab("Review");
+    HUD.updateReviewUI(reviewState);
+    renderCurrentOverlay(false);
+
+    const runLocalBatchForRemaining = async () => {
+      if (myToken !== reviewToken || reviewState.cancelFlag) return;
+      const cachedObj = {};
+      for (const [kFen, val] of liveReviewState.localRawCache.entries()) {
+        cachedObj[kFen] = val;
+      }
+
+      const task = workerClient.call(
+        "reviewBatch",
+        {
+          startFen,
+          ucis,
+          sans: built.sans,
+          cachedEvals: cachedObj,
+          existingPlies: reviewState.plies,
+        },
+        (prog) => {
+          if (myToken !== reviewToken || reviewState.cancelFlag || !prog) return;
+          if (prog.beforeRes && prog.fenBefore) liveReviewState.localRawCache.set(prog.fenBefore, prog.beforeRes);
+          if (prog.afterRes && prog.fenAfter) liveReviewState.localRawCache.set(prog.fenAfter, prog.afterRes);
+          if (prog.rec) {
+            reviewState.plies[prog.ply - 1] = prog.rec;
+            reviewState.backendUsed = prog.rec.source || "Claude 6.0 Local";
+          }
+          reviewState.progressText = `Evaluated ${prog.ply} / ${total} (Claude 6.0 Local)...`;
+          HUD.updateReviewUI(reviewState);
+          if (reviewState.viewPly === prog.ply) renderCurrentOverlay(false);
+        }
+      );
+
+      activeReviewBatchId = task.id;
+      const res = await task.promise;
+      if (activeReviewBatchId === task.id) activeReviewBatchId = null;
+      if (myToken !== reviewToken || reviewState.cancelFlag || !res) return;
+
+      if (Array.isArray(res.plies)) {
+        for (let i = 0; i < total; i++) {
+          if (res.plies[i]) reviewState.plies[i] = res.plies[i];
+        }
+      }
+    };
+
+    if (cfg.reviewSource === "Local") {
+      await runLocalBatchForRemaining();
+    } else {
+      // Deduplicate unique FEN indices needed across all un-reviewed plies [0..total]
+      const neededIdxSet = new Set();
+      for (let ply = 1; ply <= total; ply++) {
+        if (reviewState.plies[ply - 1]) continue;
+        const lBefore = built.legalCounts[ply - 1] || 0;
+        const lAfter = built.legalCounts[ply] || 0;
+        if (lBefore > 1) {
+          neededIdxSet.add(ply - 1);
+          if (lAfter > 0) neededIdxSet.add(ply);
+        }
+      }
+
+      const neededIndices = Array.from(neededIdxSet).sort((a, b) => a - b);
+      const posResults = new Array(total + 1).fill(null);
+      let cursor = 0;
+      let consecutiveCloudFails = 0;
+      let circuitTripped = false;
+      let completedPos = 0;
+      const totalUnique = neededIndices.length;
+
+      const tryEmitReadyPlies = () => {
+        for (let ply = 1; ply <= total; ply++) {
+          if (reviewState.plies[ply - 1]) continue;
+          const lBefore = built.legalCounts[ply - 1] || 0;
+          const lAfter = built.legalCounts[ply] || 0;
+          const bRes = posResults[ply - 1];
+          const aRes = posResults[ply];
+          const readyForced = lBefore <= 1;
+          const readyMate = lBefore > 1 && bRes && lAfter === 0;
+          const readyNormal = lBefore > 1 && bRes && lAfter > 0 && aRes;
+          if (!readyForced && !readyMate && !readyNormal) continue;
+
+          const prevRec = ply >= 2 ? reviewState.plies[ply - 2] : null;
+          const rec = Core.ReviewHelpers.classifyPlyWithEvalData({
+            ply,
+            uci: ucis[ply - 1],
+            fenBefore: built.fens[ply - 1],
+            fenAfter: built.fens[ply],
+            legalBefore: lBefore,
+            legalAfter: lAfter,
+            prevRec,
+            san: built.sans[ply - 1],
+            d0: bRes && bRes.d0,
+            d1: aRes ? aRes.d0 : null,
+            secondWhiteCp: bRes ? bRes.secondWhiteCp : null,
+            backendLabel: (bRes && bRes.backendLabel) || "Cloud",
+          });
+          if (rec) {
+            reviewState.plies[ply - 1] = rec;
+            reviewState.backendUsed = rec.source || reviewState.backendUsed;
+          }
+        }
+      };
+
+      const workerLane = async () => {
+        while (!circuitTripped && !reviewState.cancelFlag && myToken === reviewToken) {
+          const i = cursor++;
+          if (i >= neededIndices.length) return;
+          const fenIdx = neededIndices[i];
+          const fen = built.fens[fenIdx];
+          const cRes = await evaluateFenCloud(fen, cfg.reviewSource);
+          if (myToken !== reviewToken || reviewState.cancelFlag) return;
+
+          if (cRes) {
+            consecutiveCloudFails = 0;
+            posResults[fenIdx] = cRes;
+            completedPos++;
+            tryEmitReadyPlies();
+            reviewState.progressText = `Evaluated ${completedPos} / ${totalUnique} unique positions (${cRes.backendLabel})...`;
+            HUD.updateReviewUI(reviewState);
+          } else {
+            consecutiveCloudFails++;
+            if (consecutiveCloudFails >= 2) {
+              circuitTripped = true;
+              return;
+            }
+            const loc = await evaluateFenForReview(fen, "Local", null);
+            if (loc) posResults[fenIdx] = loc;
+            completedPos++;
+            tryEmitReadyPlies();
+            HUD.updateReviewUI(reviewState);
+          }
+        }
+      };
+
+      await Promise.all([workerLane(), workerLane(), workerLane(), workerLane()]);
+
+      if (myToken === reviewToken && !reviewState.cancelFlag) {
+        tryEmitReadyPlies();
+        const hasMissing = reviewState.plies.some((p) => !p);
+        if (hasMissing) {
+          reviewState.progressText = "Finishing remaining positions with fast Local C6...";
+          HUD.updateReviewUI(reviewState);
+          await runLocalBatchForRemaining();
+        }
+      }
+    }
+
+    if (myToken !== reviewToken) return;
+    reviewState.reviewing = false;
+    if (!reviewState.cancelFlag) {
+      reviewState.progressText = `Review complete (${total} plies • ${reviewState.backendUsed})`;
+      addLog("REVIEW", reviewState.progressText);
+    }
+    HUD.updateReviewUI(reviewState);
+    renderCurrentOverlay(false);
+  }
+
+  function stepReview(target) {
+    const total = reviewState.moves.length;
+    if (total === 0) return;
+    let nextPly = reviewState.viewPly || 0;
+    if (target === "first") nextPly = 0;
+    else if (target === "prev") nextPly = Math.max(0, nextPly - 1);
+    else if (target === "next") nextPly = Math.min(total, nextPly + 1);
+    else if (target === "last") nextPly = total;
+    else if (typeof target === "number") nextPly = Math.max(0, Math.min(total, target));
+
+    reviewState.viewPly = nextPly;
+    HUD.updateReviewUI(reviewState);
+    renderCurrentOverlay(false);
+  }
+
+  // ==========================================================================
+  // Overlay Rendering Coordinator (Strict Current-FEN Match Required)
+  // ==========================================================================
+  function renderCurrentOverlay(animateNew) {
+    if (!lastSnap || !cfg.overlayEnabled || !cfg.enabled) {
+      Overlay.clear();
+      return;
+    }
+
+    if (activeTab === "Review" && reviewState.fens.length > 0) {
+      const ply = Math.max(0, Math.min(reviewState.viewPly, reviewState.fens.length - 1));
+      const fen = reviewState.fens[ply];
+      const mvUci = ply >= 1 ? reviewState.moves[ply - 1] : null;
+      const rec = ply >= 1 ? reviewState.plies[ply - 1] : null;
+      Overlay.renderReviewBoard({
+        rect: lastSnap.rect,
+        flipped: lastSnap.flipped,
+        fen,
+        fromSq: mvUci ? mvUci.slice(0, 2) : null,
+        toSq: mvUci ? mvUci.slice(2, 4) : null,
+        rec,
+      });
+      return;
+    }
+
+    // Only draw move arrows if Claude 6 has COMMITTED a decision for this exact current FEN
+    const isCommittedMatch = !!(committedAnalysis && committedAnalysis.committed && committedAnalysis.fen === lastSnap.fen);
+    const candidates = isCommittedMatch ? committedAnalysis.candidates : [];
+    const previewIndex = isCommittedMatch ? (committedAnalysis.previewIndex || 0) : 0;
+    const openingTag = isCommittedMatch && committedAnalysis.info ? committedAnalysis.info.openingTag : null;
+
+    const premove = (cfg.ponderEnabled && cfg.premoveEnabled && lastSnap.turn !== cfg.selectedSide && !lastSnap.nativePremove)
+      ? ponderState.premove
+      : null;
+
+    const liveRec = (cfg.liveReviewEnabled && lastSnap.ply >= 1 && liveReviewState.recs[lastSnap.ply - 1])
+      ? liveReviewState.recs[lastSnap.ply - 1]
+      : null;
+
+    Overlay.renderLive({
+      rect: lastSnap.rect,
+      flipped: lastSnap.flipped,
+      candidates,
+      previewIndex,
+      highlightsEnabled: cfg.highlightsEnabled,
+      arrowEnabled: cfg.arrowEnabled,
+      multiArrowEnabled: cfg.multiArrowEnabled,
+      bestMoveOnly: cfg.bestMoveOnly,
+      premove,
+      openingTag,
+      liveRec,
+      animateNew: !!animateNew,
+    });
+  }
+
+  // ==========================================================================
+  // Game Reset & 80ms DOM Poll Loop
+  // ==========================================================================
+  function resetForNewGame(snap, reason) {
+    cancelAutoplay();
+    analyzeSerial++;
+    ponderSerial++;
+    premoveSerial++;
+    lastAutoSig = "";
+    committedAnalysis = null;
+    calculatingState = { active: false, fen: "", depth: 0, serial: analyzeSerial };
+    ponderState = { fenRequested: "", plans: {}, premove: null, activePremove: null };
+    executionLock = { active: false, fen: "", ply: -1, uci: "", untilMs: 0 };
+    submittedMoveKeys.clear();
+    Overlay.clear();
+
+    stopActiveReview("Finish or play a game, then press REVIEW GAME.");
+    liveReviewState = {
+      lastEvaluatedPly: 0,
+      recs: [],
+      lastAnimatedPly: 0,
+      inFlightPly: 0,
+      evalCache: new Map(),
+      localRawCache: new Map(),
+    };
+    reviewState = {
+      reviewing: false,
+      cancelFlag: false,
+      moves: snap ? snap.ucis.slice() : [],
+      sans: snap ? snap.sans.slice() : [],
+      fens: [],
+      legalCounts: [],
+      plies: [],
+      viewPly: 0,
+      myColor: cfg.selectedSide === "black" ? -1 : 1,
+      backendUsed: "Ready",
+      progressText: "Finish or play a game, then press REVIEW GAME.",
+    };
+
+    workerClient.request("clearHash", {}).catch(() => {});
+    HUD.setCalculatingState({ calculating: false });
+    HUD.updateCandidates({ candidates: [], previewIndex: 0, selectedSide: cfg.selectedSide, info: {}, thinking: false, committed: false });
+    HUD.updateLiveReviewStrip(cfg.liveReviewEnabled, null, "Live Review: waiting for moves...");
+    HUD.updateReviewUI(reviewState);
+    if (reason) addLog("SESSION", reason);
+  }
+
+  function pollTick() {
+    const snap = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null);
+    if (!snap) {
+      if (lastSnap) {
+        lastSnap = null;
+        committedAnalysis = null;
+        Overlay.clear();
+        HUD.setOpening("waiting for Chess.com / Lichess board");
+      }
+      return;
+    }
+
+    // Ignore transient DOM frames while a piece is mid-drag (prevents phantom board-change triggers)
+    if (snap.dragging) {
+      return;
+    }
+
+    const rectSig = `${Math.round(snap.rect.left)}:${Math.round(snap.rect.top)}:${Math.round(snap.rect.width)}:${snap.flipped}`;
+    const sessionChanged = snap.sessionId !== lastSessionId;
+    const gameRestarted = lastPly > 1 && snap.ply <= 1;
+
+    lastSnap = snap;
+
+    if (cfg.sideMode === "auto" && cfg.selectedSide !== snap.myColor) {
+      cfg.selectedSide = snap.myColor;
+      reviewState.myColor = cfg.selectedSide === "black" ? -1 : 1;
+      HUD.syncSettingsUI(cfg);
+    }
+
+    if (sessionChanged || gameRestarted) {
+      lastSessionId = snap.sessionId;
+      lastFen = "";
+      lastPly = snap.ply;
+      resetForNewGame(snap, `Detected ${snap.site} session (${snap.myColor})`);
+    }
+
+    const fenChanged = snap.fen !== lastFen;
+    let handledByPremove = false;
+
+    if (fenChanged) {
+      lastFen = snap.fen;
+      lastPly = snap.ply;
+      cancelAutoplay();
+      executionLock.active = false;
+
+      // Immediately clear outdated committed arrows & invalidate in-flight stale searches
+      analyzeSerial++;
+      committedAnalysis = null;
+      calculatingState.active = false;
+      HUD.setCalculatingState({ calculating: false });
+      HUD.updateCandidates({ candidates: [], previewIndex: 0, selectedSide: cfg.selectedSide, info: {}, thinking: false, committed: false });
+      Overlay.clear();
+
+      // Sync review move buffers while playing
+      if (!reviewState.reviewing && snap.ucis && snap.ucis.length > 0) {
+        reviewState.moves = snap.ucis.slice();
+        reviewState.sans = snap.sans.slice();
+        if (activeTab === "Review") HUD.updateReviewUI(reviewState);
+      }
+
+      // Opening & Threats update once per new FEN
+      const stateObj = Core.fenToBoardState(snap.fen);
+      if (stateObj) {
+        HUD.setOpening(Core.detectOpening(stateObj.board, cfg.selectedSide, snap.fen));
+        HUD.updateThreats(Core.scanThreats(stateObj.board, cfg.selectedSide, stateObj), cfg.selectedSide);
+      }
+
+      // Trigger Live Review on newly played ply
+      if (cfg.enabled && cfg.liveReviewEnabled && snap.ply >= 1 && snap.ply > liveReviewState.lastEvaluatedPly) {
+        runLiveReviewForPly(snap, snap.ply);
+      }
+
+      // Opponent turn -> ponder; My turn -> validate/execute armed premove if any
+      if (snap.turn !== cfg.selectedSide && !snap.over && snap.viewPly === null) {
+        ponderState.activePremove = null;
+        runPonder(snap.fen);
+      } else if (snap.turn === cfg.selectedSide && !snap.over && snap.viewPly === null) {
+        const queued = ponderState.activePremove || ponderState.premove;
+        ponderState.premove = null;
+        ponderState.activePremove = null;
+        if (queued && queued.uci && cfg.enabled && cfg.ponderEnabled && cfg.premoveEnabled) {
+          handledByPremove = true;
+          handleArrivalPremove(snap, queued);
+        }
+      }
+    }
+
+    if (fenChanged || rectSig !== lastRectSig) {
+      lastRectSig = rectSig;
+      renderCurrentOverlay(false);
+    }
+
+    // Turn-sync Auto Analysis (skipped if premove handler already took control of this FEN)
+    if (!handledByPremove && cfg.enabled && cfg.autoAnalyze && snap.turn === cfg.selectedSide && !snap.over && snap.viewPly === null) {
+      const autoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
+      if (autoSig !== lastAutoSig) {
+        lastAutoSig = autoSig;
+        runAnalysis(false);
+      }
+    }
+  }
+
+  // ==========================================================================
+  // Clipboard Helper & HUD Handlers
+  // ==========================================================================
+  function copyTextToClipboard(txt) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(txt).catch(() => fallbackCopy(txt));
+    }
+    return Promise.resolve(fallbackCopy(txt));
+  }
+
+  function fallbackCopy(txt) {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (_) {}
+    ta.remove();
+  }
+
+  function cycleFrom(arr, cur) {
+    const idx = arr.indexOf(cur);
+    return arr[(idx + 1) % arr.length];
+  }
+
+  function mountEverything() {
+    HUD.mount({
+      onAnalyze: () => {
+        lastAutoSig = "";
+        runAnalysis(true);
+      },
+      onPreviewCandidate: (idx) => {
+        if (!committedAnalysis || !committedAnalysis.candidates[idx]) return;
+        committedAnalysis.previewIndex = idx;
+        HUD.updateCandidates({
+          candidates: committedAnalysis.candidates,
+          previewIndex: idx,
+          selectedSide: cfg.selectedSide,
+          info: committedAnalysis.info,
+          thinking: false,
+          committed: true,
+        });
+        renderCurrentOverlay(false);
+      },
+      onToggleAI: () => {
+        const next = !cfg.enabled;
+        saveSettings({ enabled: next });
+        if (!next) {
+          cancelAutoplay();
+          Overlay.clear();
+          HUD.setStatus("Claude AI paused.", Core.THEME.warning);
+        } else {
+          lastAutoSig = "";
+          HUD.setStatus("Claude AI active.", Core.THEME.success);
+        }
+      },
+      onToggleSide: () => {
+        const nextSide = cfg.selectedSide === "white" ? "black" : "white";
+        lastAutoSig = "";
+        ponderState.premove = null;
+        ponderState.activePremove = null;
+        saveSettings({ sideMode: "manual", selectedSide: nextSide });
+        HUD.setStatus(`Playing color set to ${nextSide.toUpperCase()}.`, Core.THEME.accent2);
+      },
+      onCycleMode: () => {
+        const nextMode = cycleFrom(Core.ENGINE_MODE_ORDER, cfg.engineMode);
+        lastAutoSig = "";
+        saveSettings({ engineMode: nextMode });
+        HUD.setStatus(`Engine mode: ${nextMode}`, Core.THEME.accent);
+      },
+      onCycleStyle: () => {
+        const nextStyle = cycleFrom(STYLES_ORDER, cfg.style);
+        lastAutoSig = "";
+        saveSettings({ style: nextStyle });
+        const desc = (C1.STYLE_INFO && C1.STYLE_INFO[nextStyle]) || nextStyle;
+        HUD.setStatus(`Style: ${nextStyle} — ${desc}`, Core.THEME.accent);
+      },
+      onCycleElo: () => {
+        const nextElo = cycleFrom(Core.ELO_SKILL_ORDER, cfg.eloSkill);
+        const prof = Core.ELO_SKILL_PROFILES[nextElo];
+        lastAutoSig = "";
+        saveSettings({ eloSkill: nextElo });
+        HUD.setStatus(`ELO Skill: ${nextElo} (${prof ? prof.estimated : ""})`, Core.THEME.accent2);
+      },
+      onToggleAuto: () => {
+        const next = !cfg.autoAnalyze;
+        lastAutoSig = "";
+        saveSettings({ autoAnalyze: next });
+        HUD.setStatus(next ? "Auto turn-sync ON." : "Auto turn-sync OFF.", next ? Core.THEME.success : Core.THEME.muted);
+      },
+      onToggleHighlights: () => saveSettings({ highlightsEnabled: !cfg.highlightsEnabled }),
+      onToggleArrows: () => saveSettings({ arrowEnabled: !cfg.arrowEnabled }),
+      onToggleMultiArrows: () => saveSettings({ multiArrowEnabled: !cfg.multiArrowEnabled }),
+      onToggleBestOnly: () => {
+        lastAutoSig = "";
+        saveSettings({ bestMoveOnly: !cfg.bestMoveOnly });
+      },
+      onTogglePonder: () => {
+        const next = !cfg.ponderEnabled;
+        if (!next) {
+          ponderState.premove = null;
+          ponderState.activePremove = null;
+        }
+        saveSettings({ ponderEnabled: next, premoveEnabled: next ? cfg.premoveEnabled : false });
+        HUD.setStatus(next ? "Opponent-turn pondering enabled." : "Pondering disabled.", Core.THEME.accent2);
+      },
+      onTogglePremove: () => {
+        if (!cfg.ponderEnabled) {
+          HUD.setStatus("Enable PONDER first to use Premove.", Core.THEME.warning);
+          return;
+        }
+        const next = !cfg.premoveEnabled;
+        if (!next) {
+          ponderState.premove = null;
+          ponderState.activePremove = null;
+        }
+        saveSettings({ premoveEnabled: next });
+      },
+      onNewGame: () => {
+        resetForNewGame(lastSnap, "Manual New Game reset");
+        HUD.setStatus("Engine memory & transposition table cleared.", Core.THEME.success);
+      },
+      onCopyLog: () => {
+        const text = gameLog.length > 0 ? gameLog.join("\n") : "[Claude 6] No game log entries yet.";
+        copyTextToClipboard(text).then(() => {
+          HUD.setStatus(`Copied ${gameLog.length} log entries to clipboard.`, Core.THEME.success);
+        });
+      },
+      onClearLog: () => {
+        gameLog.length = 0;
+        HUD.setStatus("Game log cleared.", Core.THEME.muted);
+      },
+      onCycleFairPlay: () => {
+        const next = cycleFrom(Core.FairPlay.modeOrder, cfg.fairPlay);
+        lastAutoSig = "";
+        saveSettings({ fairPlay: next });
+        HUD.setStatus(`FairPlay pacing: ${next} (advisory-only).`, Core.THEME.accent2);
+      },
+      onToggleGambitsAny: () => {
+        lastAutoSig = "";
+        saveSettings({ allowGambitsAnyStyle: !cfg.allowGambitsAnyStyle });
+      },
+      onCycleReviewSource: () => {
+        const next = cycleFrom(Core.ReviewHelpers.sourceOrder, cfg.reviewSource);
+        saveSettings({ reviewSource: next });
+        HUD.setStatus(`Review engine: ${Core.ReviewHelpers.sourceDisplayLabel(next)}`, Core.THEME.accent2);
+      },
+      onRunFairPlayTest: () => {
+        workerClient.request("selfTest", {}).then((res) => {
+          HUD.setStatus(res.summary, res.passed ? Core.THEME.success : Core.THEME.danger);
+          addLog("FAIRPLAY TEST", res.summary);
+        });
+      },
+      onToggleLiveReview: () => {
+        const next = !cfg.liveReviewEnabled;
+        saveSettings({ liveReviewEnabled: next });
+        HUD.updateLiveReviewStrip(next, null, next ? "Live Review active." : "Live Review paused.");
+      },
+      onToggleAutoplay: () => {
+        const next = !cfg.autoplayEnabled;
+        if (!next) cancelAutoplay();
+        saveSettings({ autoplayEnabled: next });
+        HUD.setStatus(next ? "Autoplay execution ON." : "Autoplay execution OFF.", next ? Core.THEME.success : Core.THEME.muted);
+      },
+      onReviewStartStop: () => startFullGameReview(),
+      onReviewStep: (target) => stepReview(target),
+      onTabChange: (tabName) => {
+        activeTab = tabName;
+        renderCurrentOverlay(false);
+      },
+    });
+
+    try {
+      chrome.storage.local.get(["claudeSettings"], (res) => {
+        cfg = Object.assign({}, DEFAULT_SETTINGS, (res && res.claudeSettings) || {});
+        Core.FairPlay.mode = cfg.fairPlay;
+        reviewState.myColor = cfg.selectedSide === "black" ? -1 : 1;
+        HUD.syncSettingsUI(cfg);
+        HUD.setVisible(cfg.hudVisible !== false);
+        HUD.updateLiveReviewStrip(cfg.liveReviewEnabled, null, "Live Review: waiting for moves...");
+      });
+
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === "local" && changes.claudeSettings && changes.claudeSettings.newValue) {
+          const prevHud = cfg.hudVisible;
+          cfg = Object.assign({}, DEFAULT_SETTINGS, changes.claudeSettings.newValue);
+          Core.FairPlay.mode = cfg.fairPlay;
+          reviewState.myColor = cfg.selectedSide === "black" ? -1 : 1;
+          HUD.syncSettingsUI(cfg);
+          if (prevHud !== cfg.hudVisible) HUD.setVisible(cfg.hudVisible !== false);
+          if (!cfg.autoplayEnabled || !cfg.enabled) cancelAutoplay();
+          if (!cfg.ponderEnabled || !cfg.premoveEnabled) {
+            ponderState.premove = null;
+            ponderState.activePremove = null;
+          }
+          lastAutoSig = "";
+          renderCurrentOverlay(false);
+        }
+      });
+    } catch (_) {
+      HUD.syncSettingsUI(cfg);
+    }
+
+    try {
+      chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+        if (!msg || !msg.type) return false;
+        if (msg.type === "CLAUDE_GET_HEALTH") {
+          sendResponse(Adapter.getHealth());
+          return false;
+        }
+        if (msg.type === "CLAUDE_TOGGLE_HUD") {
+          const next = typeof msg.visible === "boolean" ? msg.visible : !HUD.getState().visible;
+          HUD.setVisible(next);
+          saveSettings({ hudVisible: next });
+          sendResponse({ ok: true, visible: next });
+          return false;
+        }
+        if (msg.type === "CLAUDE_RUN_ANALYZE") {
+          lastAutoSig = "";
+          runAnalysis(true);
+          sendResponse({ ok: true });
+          return false;
+        }
+        if (msg.type === "CLAUDE_UPDATE_SETTINGS" && msg.patch) {
+          saveSettings(msg.patch);
+          sendResponse({ ok: true });
+          return false;
+        }
+        return false;
+      });
+    } catch (_) {}
+
+    document.addEventListener("keydown", (e) => {
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.key === "h" || e.key === "H") {
+        const next = !HUD.getState().visible;
+        HUD.setVisible(next);
+        saveSettings({ hudVisible: next });
+      } else if (e.key === "g" || e.key === "G") {
+        lastAutoSig = "";
+        runAnalysis(true);
+      } else if (activeTab === "Review" && reviewState.moves.length > 0) {
+        if (e.key === "ArrowLeft") { e.preventDefault(); stepReview("prev"); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); stepReview("next"); }
+        else if (e.key === "Home") { e.preventDefault(); stepReview("first"); }
+        else if (e.key === "End") { e.preventDefault(); stepReview("last"); }
+      }
+    });
+
+    addLog("BOOT", "Claude 6 Gemini Edition mounted (100% local MV3).");
+    setInterval(pollTick, 80);
+    setTimeout(pollTick, 120);
+  }
+
+  mountEverything();
+})();

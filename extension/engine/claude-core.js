@@ -1,0 +1,2099 @@
+// Claude 6 Gemini Edition — Core Architecture, FairPlay, Tactical Safety, Threats, Book & Review System
+// Ported faithfully from Claude5_RoChess.lua (v6.0 Gemini Edition)
+(function (root) {
+  "use strict";
+
+  function getClaude1() {
+    if (root.Claude1) return root.Claude1;
+    if (typeof require === "function") {
+      try { return require("./claude-engine.js"); } catch (_) {}
+    }
+    return null;
+  }
+
+  const MATE_SCORE = 1000000;
+  const TOP_MOVE_COUNT = 3;
+  const STD_START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+  const FILE_NAMES = ["a", "b", "c", "d", "e", "f", "g", "h"];
+  const PROMOTION_PIECES = ["queen", "rook", "bishop", "knight"];
+
+  const ENGINE_MODES = {
+    Instant: { timeLimit: 1.40, softLimit: 0.48, maxDepth: 30, minDepth: 6, easyMinDepth: 7, easyMargin: 150, easyReduce: 2, qchecks: false, singular: false },
+    Blitz:   { timeLimit: 4.80, softLimit: 1.65, maxDepth: 38, minDepth: 7, easyMinDepth: 9, easyMargin: 190, easyReduce: 1, qchecks: true,  singular: true  },
+    Deep:    { timeLimit: 15.00, softLimit: 5.60, maxDepth: 50, minDepth: 8, easyMinDepth: 11, easyMargin: 260, easyReduce: 1, qchecks: true,  singular: true  },
+  };
+  const ENGINE_MODE_ORDER = ["Instant", "Blitz", "Deep"];
+
+  const PIECE_VALUES = { pawn: 100, knight: 320, bishop: 330, rook: 500, queen: 900, king: 20000 };
+  const MG_VALUE = { pawn: 100, knight: 325, bishop: 335, rook: 510, queen: 950, king: 20000 };
+  const PIECE_LETTERS = { pawn: "", knight: "N", bishop: "B", rook: "R", queen: "Q", king: "K" };
+  const PIECE_VAL_REVIEW = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+
+  const THEME = {
+    background: "#0E1016",
+    header: "#1A181E",
+    surface: "#1D1B22",
+    surface2: "#26232C",
+    surface3: "#34303C",
+    text: "#F6F3EE",
+    muted: "#A8A199",
+    faint: "#76706A",
+    accent: "#D97757",
+    accent2: "#7AA2F7",
+    success: "#4AC688",
+    warning: "#F0B84C",
+    danger: "#E85A5A",
+    source: "#7AA2F7",
+    destination: "#4AC688",
+    premove: "#EC4038",
+    blackBar: "#1D1F27",
+    whiteBar: "#E8EBF4",
+  };
+
+  const CLS_STYLES = {
+    brilliant:  { label: "Brilliant",  short: "Brilliant", sym: "!!", color: "#1CC8B4", tint: "#1CC8B4", textColor: "#16A696" },
+    great:      { label: "Great Move", short: "Great",     sym: "!",  color: "#5B84B1", tint: "#4A77A8", textColor: "#4A77A8" },
+    best:       { label: "Best",       short: "Best",      sym: "★",  color: "#81B64C", tint: "#81B64C" },
+    excellent:  { label: "Excellent",  short: "Excel",     sym: "✓",  color: "#96C65C", tint: "#96C65C" },
+    good:       { label: "Good",       short: "Good",      sym: "✓",  color: "#91A294", tint: "#91A294" },
+    book:       { label: "Book",       short: "Book",      sym: "B",  color: "#BA986C", tint: "#BA986C" },
+    forced:     { label: "Forced",     short: "Forced",    sym: "•",  color: "#949CAA", tint: "#949CAA" },
+    inaccuracy: { label: "Inaccuracy", short: "Inacc",     sym: "?!", color: "#F0C846", tint: "#F0C846" },
+    mistake:    { label: "Mistake",    short: "Mistake",   sym: "?",  color: "#F0923C", tint: "#F0923C" },
+    miss:       { label: "Miss",       short: "Miss",      sym: "✕",  color: "#E8766C", tint: "#E8766C" },
+    blunder:    { label: "Blunder",    short: "Blunder",   sym: "??", color: "#D7463C", tint: "#D7463C" },
+  };
+
+  const ELO_SKILL_ORDER = ["Full", "Expert", "Advanced", "Intermediate", "Casual", "Beginner"];
+  const ELO_SKILL_PROFILES = {
+    Full:         { label: "FULL",         minimumLoss: 0, maximumLoss: 0,   estimated: "maximum" },
+    Expert:       { label: "EXPERT",       minimumLoss: 0, maximumLoss: 18,  estimated: "2200+",    qualitySafe: true },
+    Advanced:     { label: "ADVANCED",     minimumLoss: 0, maximumLoss: 35,  estimated: "1800-ish", qualitySafe: true },
+    Intermediate: { label: "INTERMEDIATE", minimumLoss: 0, maximumLoss: 90,  estimated: "1400-ish" },
+    Casual:       { label: "CASUAL",       minimumLoss: 0, maximumLoss: 180, estimated: "1000-ish" },
+    Beginner:     { label: "BEGINNER",     minimumLoss: 0, maximumLoss: 320, estimated: "600-ish" },
+  };
+
+  const FEN_CHAR_MAP = {
+    P: { color: "white", kind: "pawn" },
+    N: { color: "white", kind: "knight" },
+    B: { color: "white", kind: "bishop" },
+    R: { color: "white", kind: "rook" },
+    Q: { color: "white", kind: "queen" },
+    K: { color: "white", kind: "king" },
+    p: { color: "black", kind: "pawn" },
+    n: { color: "black", kind: "knight" },
+    b: { color: "black", kind: "bishop" },
+    r: { color: "black", kind: "rook" },
+    q: { color: "black", kind: "queen" },
+    k: { color: "black", kind: "king" },
+  };
+
+  // ============================================================================
+  // Shared Board & Chess Helpers
+  // ============================================================================
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  function inBounds(file, rank) {
+    return file >= 1 && file <= 8 && rank >= 1 && rank <= 8;
+  }
+
+  function opposite(color) {
+    return color === "white" ? "black" : "white";
+  }
+
+  function squareName(file, rank) {
+    return FILE_NAMES[file - 1] + String(rank);
+  }
+
+  function squareCoordinates(name) {
+    if (typeof name !== "string") return null;
+    const lower = name.toLowerCase();
+    if (!/^[a-h][1-8]$/.test(lower)) return null;
+    return {
+      file: lower.charCodeAt(0) - 96,
+      rank: parseInt(lower[1], 10),
+    };
+  }
+
+  function createEmptyBoard() {
+    const board = new Array(9);
+    for (let r = 1; r <= 8; r++) board[r] = new Array(9).fill(null);
+    return board;
+  }
+
+  function cloneBoard(board) {
+    const copy = createEmptyBoard();
+    for (let r = 1; r <= 8; r++) {
+      for (let f = 1; f <= 8; f++) {
+        const p = board[r][f];
+        if (p) copy[r][f] = { color: p.color, kind: p.kind };
+      }
+    }
+    return copy;
+  }
+
+  function boardHash(board, colorToMove) {
+    let out = "";
+    for (let r = 1; r <= 8; r++) {
+      for (let f = 1; f <= 8; f++) {
+        const p = board[r][f];
+        if (!p) {
+          out += ".";
+        } else {
+          let letter = p.kind === "knight" ? "n" : p.kind[0];
+          if (p.color === "white") letter = letter.toUpperCase();
+          out += letter;
+        }
+      }
+    }
+    out += colorToMove === "white" ? "w" : "b";
+    return out;
+  }
+
+  function pieceHash(board) {
+    return boardHash(board, "white").slice(0, 64);
+  }
+
+  function fenToBoardState(fen) {
+    if (typeof fen !== "string") return null;
+    const parts = fen.trim().split(/\s+/);
+    if (parts.length < 2) return null;
+    const [placement, activeColor, castlingField = "-", epField = "-", halfStr = "0", fullStr = "1"] = parts;
+
+    const board = createEmptyBoard();
+    const rows = placement.split("/");
+    if (rows.length !== 8) return null;
+
+    let pieceCount = 0;
+    for (let idx = 0; idx < 8; idx++) {
+      const rank = 8 - idx;
+      const row = rows[idx];
+      let file = 1;
+      for (let i = 0; i < row.length; i++) {
+        const ch = row[i];
+        const empty = Number(ch);
+        if (empty >= 1 && empty <= 8) {
+          file += empty;
+        } else {
+          const spec = FEN_CHAR_MAP[ch];
+          if (!spec || file > 8) return null;
+          board[rank][file] = { color: spec.color, kind: spec.kind };
+          pieceCount++;
+          file++;
+        }
+      }
+      if (file !== 9) return null;
+    }
+
+    const turn = activeColor === "b" ? "black" : "white";
+    const castling = {
+      K: castlingField.includes("K"),
+      Q: castlingField.includes("Q"),
+      k: castlingField.includes("k"),
+      q: castlingField.includes("q"),
+    };
+    const enPassant = epField !== "-" && squareCoordinates(epField) ? epField.toLowerCase() : null;
+    return {
+      board,
+      fen,
+      turn,
+      castling,
+      enPassant,
+      halfmove: parseInt(halfStr, 10) || 0,
+      fullmove: parseInt(fullStr, 10) || 1,
+      pieceCount,
+    };
+  }
+
+  function boardToFen(board, selectedSide, stateMeta) {
+    const syms = { pawn: "p", knight: "n", bishop: "b", rook: "r", queen: "q", king: "k" };
+    const rows = [];
+    for (let r = 8; r >= 1; r--) {
+      let row = "";
+      let empty = 0;
+      for (let f = 1; f <= 8; f++) {
+        const p = board[r][f];
+        if (!p) {
+          empty++;
+        } else {
+          if (empty > 0) { row += empty; empty = 0; }
+          let s = syms[p.kind];
+          if (p.color === "white") s = s.toUpperCase();
+          row += s;
+        }
+      }
+      if (empty > 0) row += empty;
+      rows.push(row);
+    }
+    const castling = stateMeta && stateMeta.castling
+      ? ((stateMeta.castling.K ? "K" : "") + (stateMeta.castling.Q ? "Q" : "") + (stateMeta.castling.k ? "k" : "") + (stateMeta.castling.q ? "q" : "")) || "-"
+      : "-";
+    const ep = stateMeta && stateMeta.enPassant ? stateMeta.enPassant : "-";
+    const half = stateMeta && Number.isFinite(stateMeta.halfmove) ? stateMeta.halfmove : 0;
+    const full = stateMeta && Number.isFinite(stateMeta.fullmove) ? stateMeta.fullmove : 1;
+    return `${rows.join("/")} ${selectedSide === "white" ? "w" : "b"} ${castling} ${ep} ${half} ${full}`;
+  }
+
+  function findKing(board, color) {
+    for (let r = 1; r <= 8; r++) {
+      for (let f = 1; f <= 8; f++) {
+        const p = board[r][f];
+        if (p && p.color === color && p.kind === "king") return { file: f, rank: r };
+      }
+    }
+    return null;
+  }
+
+  function isSquareAttacked(board, tf, tr, attackingColor) {
+    const pawnDir = attackingColor === "white" ? 1 : -1;
+    const pawnSrcRank = tr - pawnDir;
+    for (const fo of [-1, 1]) {
+      const f = tf + fo;
+      if (inBounds(f, pawnSrcRank)) {
+        const p = board[pawnSrcRank][f];
+        if (p && p.color === attackingColor && p.kind === "pawn") return true;
+      }
+    }
+
+    const knOffsets = [[1, 2], [2, 1], [2, -1], [1, -2], [-1, -2], [-2, -1], [-2, 1], [-1, 2]];
+    for (const [df, dr] of knOffsets) {
+      const f = tf + df, r = tr + dr;
+      if (inBounds(f, r)) {
+        const p = board[r][f];
+        if (p && p.color === attackingColor && p.kind === "knight") return true;
+      }
+    }
+
+    for (const [df, dr] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+      let f = tf + df, r = tr + dr;
+      while (inBounds(f, r)) {
+        const p = board[r][f];
+        if (p) {
+          if (p.color === attackingColor && (p.kind === "bishop" || p.kind === "queen")) return true;
+          break;
+        }
+        f += df; r += dr;
+      }
+    }
+
+    for (const [df, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      let f = tf + df, r = tr + dr;
+      while (inBounds(f, r)) {
+        const p = board[r][f];
+        if (p) {
+          if (p.color === attackingColor && (p.kind === "rook" || p.kind === "queen")) return true;
+          break;
+        }
+        f += df; r += dr;
+      }
+    }
+
+    for (let df = -1; df <= 1; df++) {
+      for (let dr = -1; dr <= 1; dr++) {
+        if (df !== 0 || dr !== 0) {
+          const f = tf + df, r = tr + dr;
+          if (inBounds(f, r)) {
+            const p = board[r][f];
+            if (p && p.color === attackingColor && p.kind === "king") return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function isKingInCheck(board, color) {
+    const king = findKing(board, color);
+    if (!king) return true;
+    return isSquareAttacked(board, king.file, king.rank, opposite(color));
+  }
+
+  function canCapture(target, movingColor) {
+    return target && target.color !== movingColor && target.kind !== "king";
+  }
+
+  function applyMoveObj(board, move) {
+    const nextBoard = cloneBoard(board);
+    const movingPiece = nextBoard[move.fromRank][move.fromFile];
+    if (!movingPiece) return nextBoard;
+    nextBoard[move.fromRank][move.fromFile] = null;
+    if (move.enPassant && move.captureFile && move.captureRank) {
+      nextBoard[move.captureRank][move.captureFile] = null;
+    }
+    nextBoard[move.toRank][move.toFile] = {
+      color: movingPiece.color,
+      kind: move.promotion || movingPiece.kind,
+    };
+    if (move.castle && move.rookFromFile && move.rookToFile) {
+      const rook = nextBoard[move.toRank][move.rookFromFile];
+      nextBoard[move.toRank][move.rookFromFile] = null;
+      if (rook) {
+        nextBoard[move.toRank][move.rookToFile] = { color: rook.color, kind: rook.kind };
+      }
+    }
+    return nextBoard;
+  }
+
+  function generatePseudoLegalMoves(board, color, meta) {
+    const moves = [];
+    const castling = meta && meta.castling ? meta.castling : { K: false, Q: false, k: false, q: false };
+    const enPassant = meta && meta.enPassant ? meta.enPassant : null;
+
+    for (let r = 1; r <= 8; r++) {
+      for (let f = 1; f <= 8; f++) {
+        const piece = board[r][f];
+        if (!piece || piece.color !== color) continue;
+
+        if (piece.kind === "pawn") {
+          const dir = color === "white" ? 1 : -1;
+          const startRank = color === "white" ? 2 : 7;
+          const promoRank = color === "white" ? 8 : 1;
+          const oneRank = r + dir;
+
+          if (inBounds(f, oneRank) && !board[oneRank][f]) {
+            if (oneRank === promoRank) {
+              for (const promo of PROMOTION_PIECES) {
+                moves.push({ fromFile: f, fromRank: r, toFile: f, toRank: oneRank, piece, capture: null, promotion: promo });
+              }
+            } else {
+              moves.push({ fromFile: f, fromRank: r, toFile: f, toRank: oneRank, piece, capture: null, promotion: null });
+            }
+            const twoRank = r + dir * 2;
+            if (r === startRank && inBounds(f, twoRank) && !board[twoRank][f]) {
+              moves.push({ fromFile: f, fromRank: r, toFile: f, toRank: twoRank, piece, capture: null, promotion: null });
+            }
+          }
+
+          for (const fo of [-1, 1]) {
+            const tf = f + fo, tr = r + dir;
+            if (!inBounds(tf, tr)) continue;
+            const target = board[tr][tf];
+            if (canCapture(target, color)) {
+              if (tr === promoRank) {
+                for (const promo of PROMOTION_PIECES) {
+                  moves.push({ fromFile: f, fromRank: r, toFile: tf, toRank: tr, piece, capture: target, promotion: promo });
+                }
+              } else {
+                moves.push({ fromFile: f, fromRank: r, toFile: tf, toRank: tr, piece, capture: target, promotion: null });
+              }
+            } else if (!target && enPassant && enPassant === squareName(tf, tr)) {
+              const capPawn = board[r][tf];
+              if (capPawn && capPawn.color !== color && capPawn.kind === "pawn") {
+                moves.push({
+                  fromFile: f, fromRank: r, toFile: tf, toRank: tr, piece, capture: capPawn, promotion: null,
+                  enPassant: true, captureFile: tf, captureRank: r,
+                });
+              }
+            }
+          }
+        } else if (piece.kind === "knight") {
+          for (const [df, dr] of [[1, 2], [2, 1], [2, -1], [1, -2], [-1, -2], [-2, -1], [-2, 1], [-1, 2]]) {
+            const tf = f + df, tr = r + dr;
+            if (!inBounds(tf, tr)) continue;
+            const target = board[tr][tf];
+            if (!target || canCapture(target, color)) {
+              moves.push({ fromFile: f, fromRank: r, toFile: tf, toRank: tr, piece, capture: target || null, promotion: null });
+            }
+          }
+        } else if (piece.kind === "bishop" || piece.kind === "rook" || piece.kind === "queen") {
+          const dirs = [];
+          if (piece.kind === "bishop" || piece.kind === "queen") dirs.push([1, 1], [1, -1], [-1, 1], [-1, -1]);
+          if (piece.kind === "rook" || piece.kind === "queen") dirs.push([1, 0], [-1, 0], [0, 1], [0, -1]);
+          for (const [df, dr] of dirs) {
+            let tf = f + df, tr = r + dr;
+            while (inBounds(tf, tr)) {
+              const target = board[tr][tf];
+              if (!target) {
+                moves.push({ fromFile: f, fromRank: r, toFile: tf, toRank: tr, piece, capture: null, promotion: null });
+              } else {
+                if (canCapture(target, color)) {
+                  moves.push({ fromFile: f, fromRank: r, toFile: tf, toRank: tr, piece, capture: target, promotion: null });
+                }
+                break;
+              }
+              tf += df; tr += dr;
+            }
+          }
+        } else if (piece.kind === "king") {
+          for (let df = -1; df <= 1; df++) {
+            for (let dr = -1; dr <= 1; dr++) {
+              if (df === 0 && dr === 0) continue;
+              const tf = f + df, tr = r + dr;
+              if (!inBounds(tf, tr)) continue;
+              const target = board[tr][tf];
+              if (!target || canCapture(target, color)) {
+                moves.push({ fromFile: f, fromRank: r, toFile: tf, toRank: tr, piece, capture: target || null, promotion: null });
+              }
+            }
+          }
+          const homeRank = color === "white" ? 1 : 8;
+          if (f === 5 && r === homeRank && !isKingInCheck(board, color)) {
+            const enemy = opposite(color);
+            const kKey = color === "white" ? "K" : "k";
+            const qKey = color === "white" ? "Q" : "q";
+            if (castling[kKey]) {
+              const rook = board[homeRank][8];
+              if (rook && rook.color === color && rook.kind === "rook" &&
+                  !board[homeRank][6] && !board[homeRank][7] &&
+                  !isSquareAttacked(board, 6, homeRank, enemy) &&
+                  !isSquareAttacked(board, 7, homeRank, enemy)) {
+                moves.push({
+                  fromFile: 5, fromRank: homeRank, toFile: 7, toRank: homeRank, piece,
+                  capture: null, promotion: null, castle: "king", rookFromFile: 8, rookToFile: 6,
+                });
+              }
+            }
+            if (castling[qKey]) {
+              const rook = board[homeRank][1];
+              if (rook && rook.color === color && rook.kind === "rook" &&
+                  !board[homeRank][2] && !board[homeRank][3] && !board[homeRank][4] &&
+                  !isSquareAttacked(board, 4, homeRank, enemy) &&
+                  !isSquareAttacked(board, 3, homeRank, enemy)) {
+                moves.push({
+                  fromFile: 5, fromRank: homeRank, toFile: 3, toRank: homeRank, piece,
+                  capture: null, promotion: null, castle: "queen", rookFromFile: 1, rookToFile: 4,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+    return moves;
+  }
+
+  function generateLegalMoves(board, color, meta) {
+    const legal = [];
+    for (const mv of generatePseudoLegalMoves(board, color, meta)) {
+      const nextBoard = applyMoveObj(board, mv);
+      if (!isKingInCheck(nextBoard, color)) {
+        mv._nextBoard = nextBoard;
+        legal.push(mv);
+      }
+    }
+    return legal;
+  }
+
+  function moveKey(move) {
+    if (!move) return "";
+    return `${move.fromFile}${move.fromRank}${move.toFile}${move.toRank}${move.promotion || ""}`;
+  }
+
+  function sameMove(a, b) {
+    return !!(a && b &&
+      a.fromFile === b.fromFile && a.fromRank === b.fromRank &&
+      a.toFile === b.toFile && a.toRank === b.toRank &&
+      a.promotion === b.promotion);
+  }
+
+  function moveToCoordinates(move) {
+    if (!move) return "";
+    const p = move.promotion ? (move.promotion === "knight" ? "n" : move.promotion[0]) : "";
+    return squareName(move.fromFile, move.fromRank) + squareName(move.toFile, move.toRank) + p;
+  }
+
+  function moveToDisplay(move) {
+    if (!move) return "-- → --";
+    return squareName(move.fromFile, move.fromRank).toUpperCase() + " → " + squareName(move.toFile, move.toRank).toUpperCase();
+  }
+
+  function moveToNotation(board, move, allLegal) {
+    if (!move) return "--";
+    const dest = squareName(move.toFile, move.toRank);
+    let notation;
+    if (move.castle === "king") {
+      notation = "O-O";
+    } else if (move.castle === "queen") {
+      notation = "O-O-O";
+    } else if (move.piece.kind === "pawn") {
+      notation = move.capture ? `${FILE_NAMES[move.fromFile - 1]}x${dest}` : dest;
+    } else {
+      let disambig = "";
+      if (allLegal) {
+        let sameFile = false, sameRank = false, ambig = false;
+        for (const other of allLegal) {
+          if (other !== move && other.piece.kind === move.piece.kind &&
+              other.toFile === move.toFile && other.toRank === move.toRank) {
+            ambig = true;
+            if (other.fromFile === move.fromFile) sameFile = true;
+            if (other.fromRank === move.fromRank) sameRank = true;
+          }
+        }
+        if (ambig) {
+          if (!sameFile) disambig = FILE_NAMES[move.fromFile - 1];
+          else if (!sameRank) disambig = String(move.fromRank);
+          else disambig = squareName(move.fromFile, move.fromRank);
+        }
+      }
+      notation = PIECE_LETTERS[move.piece.kind] + disambig + (move.capture ? "x" : "") + dest;
+    }
+    if (move.promotion) {
+      notation += "=" + PIECE_LETTERS[move.promotion];
+    }
+    const nextBoard = move._nextBoard || applyMoveObj(board, move);
+    const enemy = opposite(move.piece.color);
+    if (isKingInCheck(nextBoard, enemy)) {
+      const replies = generateLegalMoves(nextBoard, enemy, null);
+      notation += replies.length === 0 ? "#" : "+";
+    }
+    return notation;
+  }
+
+  function normalizeCastlingUci(board, color, uci) {
+    if (typeof uci !== "string") return uci;
+    const lower = uci.toLowerCase();
+    const homeRank = color === "white" ? 1 : (color === "black" ? 8 : null);
+    if (board && homeRank) {
+      const king = board[homeRank] && board[homeRank][5];
+      if (king && king.color === color && king.kind === "king") {
+        if (lower === `e${homeRank}h${homeRank}`) return `e${homeRank}g${homeRank}`;
+        if (lower === `e${homeRank}a${homeRank}`) return `e${homeRank}c${homeRank}`;
+      }
+    } else {
+      if (lower === "e1h1") return "e1g1";
+      if (lower === "e1a1") return "e1c1";
+      if (lower === "e8h8") return "e8g8";
+      if (lower === "e8a8") return "e8c8";
+    }
+    return lower;
+  }
+
+  function resolveArrowSquares(mv, board) {
+    if (!mv) return { from: null, to: null };
+    let ff = mv.fromFile, fr = mv.fromRank, tf = mv.toFile, tr = mv.toRank;
+    if (!ff || !fr || !tf || !tr) return { from: null, to: null };
+    const piece = mv.piece || (board && board[fr] && board[fr][ff]);
+    if (mv.castle === "king" || (piece && piece.kind === "king" && ff === 5 && (fr === 1 || fr === 8) && tr === fr && (tf === 8 || tf === 7))) {
+      tf = 7; tr = fr;
+    } else if (mv.castle === "queen" || (piece && piece.kind === "king" && ff === 5 && (fr === 1 || fr === 8) && tr === fr && (tf === 1 || tf === 3))) {
+      tf = 3; tr = fr;
+    }
+    return { from: squareName(ff, fr), to: squareName(tf, tr) };
+  }
+
+  function findLegalMoveByUci(board, color, uci, meta) {
+    if (typeof uci !== "string" || !board) return null;
+    const norm = normalizeCastlingUci(board, color, uci);
+    if (norm.length < 4) return null;
+    const fromFile = norm.charCodeAt(0) - 96;
+    const fromRank = parseInt(norm[1], 10);
+    const toFile = norm.charCodeAt(2) - 96;
+    const toRank = parseInt(norm[3], 10);
+    const promoLetter = norm[4] || "";
+    const promoMap = { q: "queen", r: "rook", b: "bishop", n: "knight" };
+    const promotion = promoMap[promoLetter] || null;
+    if (!inBounds(fromFile, fromRank) || !inBounds(toFile, toRank)) return null;
+
+    const legal = generateLegalMoves(board, color, meta);
+    for (const m of legal) {
+      if (m.fromFile === fromFile && m.fromRank === fromRank &&
+          m.toFile === toFile && m.toRank === toRank &&
+          m.promotion === promotion) {
+        return m;
+      }
+    }
+    return null;
+  }
+
+  // ============================================================================
+  // Tactical Safety & Move Ordering (faithful port of EngineCore safety layer)
+  // ============================================================================
+  function materialBalance(board) {
+    let total = 0;
+    for (let r = 1; r <= 8; r++) {
+      for (let f = 1; f <= 8; f++) {
+        const p = board[r][f];
+        if (p && p.kind !== "king") {
+          const v = PIECE_VALUES[p.kind] || 0;
+          total += p.color === "white" ? v : -v;
+        }
+      }
+    }
+    return total;
+  }
+
+  function materialBalanceForSide(board, selectedSide) {
+    const wb = materialBalance(board);
+    return selectedSide === "white" ? wb : -wb;
+  }
+
+  function captureQuality(board, move) {
+    if (!move.capture) return 0;
+    const captured = MG_VALUE[move.capture.kind] || 0;
+    const attacker = MG_VALUE[move.piece.kind] || 0;
+    const nextBoard = move._nextBoard || applyMoveObj(board, move);
+    const attacked = isSquareAttacked(nextBoard, move.toFile, move.toRank, opposite(move.piece.color));
+    const defended = isSquareAttacked(nextBoard, move.toFile, move.toRank, move.piece.color);
+    let q = captured * 16 - attacker;
+    if (attacked) q -= attacker * (defended ? 0.45 : 1.0);
+    return q;
+  }
+
+  function orderMoves(board, moves) {
+    return [...moves].sort((a, b) => {
+      const sa = (a.capture ? 1000000 + captureQuality(board, a) * 32 : 0) + (a.promotion ? 1800000 : 0);
+      const sb = (b.capture ? 1000000 + captureQuality(board, b) * 32 : 0) + (b.promotion ? 1800000 : 0);
+      return sb - sa;
+    });
+  }
+
+  function rebindLegalCandidates(board, selectedSide, candidates, meta) {
+    const legalByKey = new Map();
+    const legal = generateLegalMoves(board, selectedSide, meta);
+    for (const lm of legal) {
+      legalByKey.set(moveKey(lm), lm);
+    }
+    const rebound = [];
+    const seen = new Set();
+    for (const cand of candidates || []) {
+      const key = cand.move ? moveKey(cand.move) : null;
+      const lm = key ? legalByKey.get(key) : null;
+      if (lm && !seen.has(key)) {
+        rebound.push(Object.assign({}, cand, { move: lm }));
+        seen.add(key);
+      }
+    }
+    return rebound;
+  }
+
+  function candidatePassesImmediateSafety(board, selectedSide, candidate) {
+    if (!candidate || !candidate.move) {
+      return { accepted: false, reason: "missing move" };
+    }
+    const nextBoard = candidate.move._nextBoard || applyMoveObj(board, candidate.move);
+    if (isKingInCheck(nextBoard, selectedSide)) {
+      return { accepted: false, reason: "leaves the king in check" };
+    }
+    const enemy = opposite(selectedSide);
+    const replies = orderMoves(nextBoard, generateLegalMoves(nextBoard, enemy, null));
+    if (replies.length === 0) return { accepted: true, reason: null };
+
+    const replyLimit = Math.min(20, replies.length);
+    const baseBalance = materialBalanceForSide(board, selectedSide);
+    let worstDrop = 0;
+    let queenCaptured = false;
+
+    for (let i = 0; i < replyLimit; i++) {
+      const reply = replies[i];
+      const replyBoard = reply._nextBoard || applyMoveObj(nextBoard, reply);
+      const legalResponses = generateLegalMoves(replyBoard, selectedSide, null);
+      if (legalResponses.length === 0 && isKingInCheck(replyBoard, selectedSide)) {
+        return { accepted: false, reason: "allows mate in one" };
+      }
+      const balanceAfterReply = materialBalanceForSide(replyBoard, selectedSide);
+      const materialDrop = baseBalance - balanceAfterReply;
+      if (materialDrop > worstDrop) worstDrop = materialDrop;
+      if (reply.capture && reply.capture.color === selectedSide && reply.capture.kind === "queen") {
+        queenCaptured = true;
+      }
+    }
+
+    const score = Number(candidate.score) || 0;
+    const relativeScore = selectedSide === "white" ? score : -score;
+    const winningMate = relativeScore >= MATE_SCORE - 500;
+
+    candidate.safetyPenalty = 0;
+    candidate.safetyWarning = null;
+
+    if (!winningMate && queenCaptured && worstDrop >= 300 && relativeScore < 350) {
+      candidate.safetyPenalty = Math.max(candidate.safetyPenalty, Math.min(980, Math.max(520, worstDrop - 80)));
+      candidate.safetyWarning = "queen exposed after the opponent's best reply";
+    }
+    if (!winningMate && worstDrop >= 700 && relativeScore < 450) {
+      candidate.safetyPenalty = Math.max(candidate.safetyPenalty, 480);
+      candidate.safetyWarning = candidate.safetyWarning || "large immediate material risk";
+    }
+    return { accepted: true, reason: candidate.safetyWarning };
+  }
+
+  function filterSafetyCandidates(board, selectedSide, candidates, meta) {
+    const safe = [];
+    const rejected = [];
+    const rebound = rebindLegalCandidates(board, selectedSide, candidates, meta);
+
+    for (const candidate of rebound) {
+      const res = candidatePassesImmediateSafety(board, selectedSide, candidate);
+      if (res.accepted) {
+        candidate.safetyVerified = true;
+        safe.push(candidate);
+      } else {
+        rejected.push({ move: candidate.move, reason: res.reason || "failed tactical safety check" });
+      }
+    }
+
+    safe.sort((a, b) => {
+      const fa = selectedSide === "white" ? (Number(a.score) || 0) : -(Number(a.score) || 0);
+      const fb = selectedSide === "white" ? (Number(b.score) || 0) : -(Number(b.score) || 0);
+      const adjA = fa - (Number(a.safetyPenalty) || 0);
+      const adjB = fb - (Number(b.safetyPenalty) || 0);
+      if (adjA === adjB) return fb - fa;
+      return adjB - adjA;
+    });
+
+    return { safe, rejected };
+  }
+
+  function relativeCandidateScore(candidate, selectedSide) {
+    const score = Number(candidate && candidate.score) || 0;
+    return selectedSide === "white" ? score : -score;
+  }
+
+  function hashText(text) {
+    const str = String(text || "");
+    let hash = 0;
+    for (let i = 0; i < str.length; i++) {
+      hash = (hash * 131 + str.charCodeAt(i)) % 2147483647;
+    }
+    return hash;
+  }
+
+  function applyEloSkill(board, selectedSide, candidates, eloSkill, meta) {
+    if (!eloSkill || eloSkill === "Full" || !candidates || candidates.length <= 1) {
+      return candidates;
+    }
+    const profile = ELO_SKILL_PROFILES[eloSkill];
+    if (!profile) return candidates;
+
+    const pool = [];
+    for (const c of candidates) {
+      if (c && c.move) {
+        const copy = Object.assign({}, c);
+        delete copy.eloPrimary;
+        delete copy.fullStrengthBest;
+        delete copy.eloSkill;
+        delete copy.eloLoss;
+        delete copy.eloEstimated;
+        pool.push(copy);
+      }
+    }
+    if (pool.length <= 1) return pool;
+
+    pool.sort((a, b) => {
+      const ra = relativeCandidateScore(a, selectedSide);
+      const rb = relativeCandidateScore(b, selectedSide);
+      if (ra === rb) return moveKey(a.move) < moveKey(b.move) ? -1 : 1;
+      return rb - ra;
+    });
+
+    const fullStrengthBest = pool[0];
+    const bestRelative = relativeCandidateScore(fullStrengthBest, selectedSide);
+    if (Math.abs(bestRelative) >= MATE_SCORE - 500) return pool;
+
+    const minLoss = Number(profile.minimumLoss) || 0;
+    const maxLoss = Number(profile.maximumLoss) || 0;
+    const metaKey = meta ? `${meta.castling ? "C" : ""}:${meta.enPassant || "-"}` : "";
+    const seed = hashText(`${boardHash(board, selectedSide)}:${metaKey}:${selectedSide}:${eloSkill}`);
+    let targetLoss = minLoss + (maxLoss > minLoss ? (seed % (maxLoss - minLoss + 1)) : 0);
+    if (profile.qualitySafe && targetLoss > maxLoss * 0.55) {
+      targetLoss = Math.floor(maxLoss * 0.55);
+    }
+
+    let chosen = fullStrengthBest;
+    let chosenDist = Infinity;
+
+    for (const c of pool) {
+      const rel = relativeCandidateScore(c, selectedSide);
+      const loss = Math.max(0, bestRelative - rel);
+      const pen = Number(c.safetyPenalty) || 0;
+      const severe = c.safetyWarning != null || pen >= 220;
+      const mateLoss = c.verificationMateLoss === true || rel <= (-MATE_SCORE + 500);
+      const majorDrop = loss >= Math.max(120, maxLoss * 2);
+
+      if (!mateLoss && !severe && !majorDrop && loss <= maxLoss) {
+        const dist = Math.abs(loss - targetLoss);
+        if (dist < chosenDist || (dist === chosenDist && moveKey(c.move) < moveKey(chosen.move))) {
+          chosen = c;
+          chosenDist = dist;
+        }
+      }
+    }
+
+    if (chosen !== fullStrengthBest) {
+      chosen.eloPrimary = true;
+      chosen.eloSkill = eloSkill;
+      chosen.eloEstimated = profile.estimated;
+      chosen.eloLoss = Math.max(0, bestRelative - relativeCandidateScore(chosen, selectedSide));
+      fullStrengthBest.fullStrengthBest = true;
+    }
+
+    const reordered = [chosen];
+    for (const c of pool) {
+      if (c !== chosen) reordered.push(c);
+    }
+    return reordered;
+  }
+
+  // ============================================================================
+  // OpeningBook (All 46 Named Grandmaster & Gambit Repertoire Lines)
+  // ============================================================================
+  const OpeningBook = {
+    enabled: true,
+    repertoireName: "Claude 6 Grandmaster Repertoire",
+    lines: [
+      { name: "Caro-Kann: Alien Gambit (Nxf7 sacrifice)", styles: "Alien,Tal,Morphy,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "g1f3", "e7e6", "f1d3"] },
+      { name: "Caro-Kann: Martian Gambit (Ne6 trap)", styles: "Alien,Tal,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5e6", "c8e6", "g1f3"] },
+      { name: "Italian: Evans Gambit Accepted", styles: "Morphy,Tal,Aggressive,Alien,Normal", gambit: true, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "b2b4", "c5b4", "c2c3", "b4a5", "d2d4", "e5d4", "e1g1"] },
+      { name: "Italian: Two Knights, Fried Liver Attack", styles: "Tal,Morphy,Aggressive,Alien,Normal", gambit: true, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5", "d7d5", "e4d5", "f6d5", "g5f7", "e8f7", "d1f3"] },
+      { name: "Italian: Traxler Counterattack", styles: "Alien,Tal,Aggressive,Normal", gambit: true, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5", "f8c5", "g5f7", "c5f2", "e1f2", "f6e4", "f2g1", "d8h4"] },
+      { name: "Sicilian: Smith-Morra Gambit", styles: "Tal,Morphy,Aggressive,Alien,Normal", gambit: true, moves: ["e2e4", "c7c5", "d2d4", "c5d4", "c2c3", "d4c3", "b1c3", "b8c6", "g1f3", "d7d6", "f1c4", "e7e6", "e1g1"] },
+      { name: "Petrov: Stafford Gambit", styles: "Alien,Tal,Aggressive,Normal", gambit: true, moves: ["e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "b8c6", "e5c6", "d7c6", "d2d3", "f8c5", "f1e2", "h7h5"] },
+      { name: "King's Gambit: Kieseritzky Attack", styles: "Morphy,Tal,Aggressive,Normal", gambit: true, moves: ["e2e4", "e7e5", "f2f4", "e5f4", "g1f3", "g7g5", "h2h4", "g5g4", "f3e5", "g8f6", "d2d4"] },
+      { name: "Vienna Gambit: Sharp Mainline", styles: "Tal,Aggressive,Morphy,Kasparov,Normal", gambit: true, moves: ["e2e4", "e7e5", "b1c3", "g8f6", "f2f4", "d7d5", "f4e5", "f6e4", "g1f3", "f8c5"] },
+      { name: "Center Game: Danish Gambit Accepted", styles: "Morphy,Tal,Aggressive,Alien,Normal", gambit: true, moves: ["e2e4", "e7e5", "d2d4", "e5d4", "c2c3", "d4c3", "f1c4", "c3b2", "c1b2"] },
+      { name: "Four Knights: Halloween Gambit", styles: "Alien,Tal,Aggressive,Normal", gambit: true, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "b1c3", "g8f6", "f3e5", "c6e5", "d2d4"] },
+      { name: "Queen's Pawn: Blackmar-Diemer Gambit", styles: "Tal,Morphy,Aggressive,Alien,Normal", gambit: true, moves: ["d2d4", "d7d5", "e2e4", "d5e4", "b1c3", "g8f6", "f2f3", "e4f3", "g1f3"] },
+      { name: "Queen's Pawn: Englund Gambit", styles: "Alien,Tal,Aggressive,Normal", gambit: true, moves: ["d2d4", "e7e5", "d4e5", "b8c6", "g1f3", "d8e7", "c1f4", "e7b4"] },
+      { name: "Ruy Lopez: Marshall Attack", styles: "Tal,Kasparov,Aggressive,Normal", gambit: true, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "f8e7", "f1e1", "b7b5", "a4b3", "e8g8", "c2c3", "d7d5"] },
+      { name: "Benko Gambit: Accepted", styles: "Tal,Kasparov,Aggressive,Normal", gambit: true, moves: ["d2d4", "g8f6", "c2c4", "c7c5", "d4d5", "b7b5", "c4b5", "a7a6", "b5a6", "c8a6", "b1c3", "d7d6"] },
+      { name: "Budapest Gambit: Adler Variation", styles: "Tal,Aggressive,Alien,Normal", gambit: true, moves: ["d2d4", "g8f6", "c2c4", "e7e5", "d4e5", "f6g4", "c1f4", "b8c6", "g1f3", "f8b4"] },
+      { name: "Ruy Lopez: Morphy Defense, Closed", styles: "Normal,Fischer,Karpov,Carlsen,Capablanca", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "f8e7", "f1e1", "b7b5", "a4b3", "d7d6", "c2c3", "e8g8", "h2h3"] },
+      { name: "Ruy Lopez: Berlin Defense", styles: "Defensive,Petrosian,Carlsen,Karpov", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6", "e1g1", "f6e4", "d2d4", "e4d6", "b5c6", "d7c6", "d4e5", "d6f5", "d1d8", "e8d8"] },
+      { name: "Ruy Lopez: Anti-Berlin 4.d3", styles: "Normal,Carlsen,Karpov", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6", "d2d3", "f8c5", "c2c3", "e8g8", "e1g1", "d7d6"] },
+      { name: "Ruy Lopez: Exchange Variation", styles: "Normal,Fischer,Capablanca", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5c6", "d7c6", "e1g1", "f7f6", "d2d4", "e5d4", "f3d4", "c6c5", "d4b3"] },
+      { name: "Ruy Lopez: Open Variation", styles: "Normal,Tal,Kasparov", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "f6e4", "d2d4", "b7b5", "a4b3", "d7d5", "d4e5", "c8e6"] },
+      { name: "Ruy Lopez: Anti-Marshall 8.a4", styles: "Normal,Carlsen,Karpov", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6", "e1g1", "f8e7", "f1e1", "b7b5", "a4b3", "e8g8", "a2a4", "c8b7"] },
+      { name: "Italian Game: Giuoco Piano", styles: "Normal,Carlsen,Kasparov", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3", "g8f6", "d2d4", "e5d4", "c3d4", "c5b4"] },
+      { name: "Italian Game: Giuoco Pianissimo", styles: "Normal,Passive,Carlsen,Karpov", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "d2d3", "g8f6", "c2c3", "d7d6", "e1g1", "e8g8", "f1e1"] },
+      { name: "Scotch Game: Mieses Variation", styles: "Normal,Kasparov,Aggressive", moves: ["e2e4", "e7e5", "g1f3", "b8c6", "d2d4", "e5d4", "f3d4", "g8f6", "d4c6", "b7c6", "e4e5", "d8e7"] },
+      { name: "Sicilian: Najdorf Mainline", styles: "Normal,Fischer,Kasparov,Tal", moves: ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4", "g8f6", "b1c3", "a7a6", "c1e3", "e7e5", "d4b3", "c8e6", "f2f3"] },
+      { name: "Sicilian: Dragon Yugoslav Attack", styles: "Aggressive,Fischer,Kasparov", moves: ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4", "g8f6", "b1c3", "g7g6", "c1e3", "f8g7", "f2f3", "e8g8", "d1d2", "b8c6"] },
+      { name: "Sicilian: Sveshnikov Variation", styles: "Normal,Kasparov,Carlsen", moves: ["e2e4", "c7c5", "g1f3", "b8c6", "d2d4", "c5d4", "f3d4", "g8f6", "b1c3", "e7e5", "d4b5", "d7d6", "c1g5", "a7a6"] },
+      { name: "Sicilian: Alapin Variation", styles: "Normal,Carlsen,Karpov", moves: ["e2e4", "c7c5", "c2c3", "g8f6", "e4e5", "f6d5", "d2d4", "c5d4", "g1f3", "b8c6", "f1c4"] },
+      { name: "Sicilian: Rossolimo Attack", styles: "Normal,Carlsen,Karpov", moves: ["e2e4", "c7c5", "g1f3", "b8c6", "f1b5", "g7g6", "b5c6", "d7c6", "d2d3", "f8g7"] },
+      { name: "French Defense: Tarrasch Variation", styles: "Normal,Karpov,Carlsen", moves: ["e2e4", "e7e6", "d2d4", "d7d5", "b1d2", "g8f6", "e4e5", "f6d7", "f1d3", "c7c5", "c2c3"] },
+      { name: "French Defense: Winawer Variation", styles: "Aggressive,Kasparov,Tal", moves: ["e2e4", "e7e6", "d2d4", "d7d5", "b1c3", "f8b4", "e4e5", "c7c5", "a2a3", "b4c3", "b2c3", "g8e7"] },
+      { name: "Caro-Kann: Classical Variation", styles: "Normal,Karpov,Capablanca,Petrosian", moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "c8f5", "e4g3", "f5g6", "h2h4", "h7h6", "g1f3"] },
+      { name: "Caro-Kann: Advance Short Variation", styles: "Normal,Carlsen,Karpov", moves: ["e2e4", "c7c6", "d2d4", "d7d5", "e4e5", "c8f5", "g1f3", "e7e6", "f1e2", "c6c5", "c1e3"] },
+      { name: "Scandinavian: Mainline 3...Qd6", styles: "Normal,Defensive,Carlsen", moves: ["e2e4", "d7d5", "e4d5", "d8d5", "b1c3", "d5d6", "d2d4", "g8f6", "g1f3", "a7a6"] },
+      { name: "Pirc Defence: Classical", styles: "Normal,Defensive", moves: ["e2e4", "d7d6", "d2d4", "g8f6", "b1c3", "g7g6", "g1f3", "f8g7", "f1e2", "e8g8", "e1g1"] },
+      { name: "Queen's Gambit Declined: Orthodox", styles: "Normal,Capablanca,Karpov,Petrosian", moves: ["d2d4", "d7d5", "c2c4", "e7e6", "b1c3", "g8f6", "c1g5", "f8e7", "e2e3", "e8g8", "g1f3", "b8d7"] },
+      { name: "Slav Defense: Mainline", styles: "Normal,Defensive,Petrosian,Carlsen", moves: ["d2d4", "d7d5", "c2c4", "c7c6", "g1f3", "g8f6", "b1c3", "d5c4", "a2a4", "c8f5", "e2e3", "e7e6"] },
+      { name: "Semi-Slav: Meran Variation", styles: "Normal,Kasparov,Carlsen", moves: ["d2d4", "d7d5", "c2c4", "c7c6", "g1f3", "g8f6", "b1c3", "e7e6", "e2e3", "b8d7", "f1d3", "d5c4", "d3c4", "b7b5"] },
+      { name: "Catalan Opening: Open Defence", styles: "Normal,Karpov,Carlsen,Petrosian", moves: ["d2d4", "g8f6", "c2c4", "e7e6", "g2g3", "d7d5", "f1g2", "d5c4", "g1f3", "f8e7", "e1g1", "e8g8"] },
+      { name: "Nimzo-Indian: Rubinstein System", styles: "Normal,Karpov,Capablanca,Carlsen", moves: ["d2d4", "g8f6", "c2c4", "e7e6", "b1c3", "f8b4", "e2e3", "e8g8", "f1d3", "d7d5", "g1f3", "c7c5"] },
+      { name: "Grunfeld Defense: Exchange", styles: "Aggressive,Kasparov,Fischer", moves: ["d2d4", "g8f6", "c2c4", "g7g6", "b1c3", "d7d5", "c4d5", "f6d5", "e2e4", "d5c3", "b2c3", "f8g7", "g1f3", "c7c5"] },
+      { name: "King's Indian: Mar del Plata", styles: "Aggressive,Kasparov,Fischer,Tal", moves: ["d2d4", "g8f6", "c2c4", "g7g6", "b1c3", "f8g7", "e2e4", "d7d6", "g1f3", "e8g8", "f1e2", "e7e5", "e1g1", "b8c6"] },
+      { name: "London System: Classical", styles: "Defensive,Passive,Carlsen", moves: ["d2d4", "d7d5", "g1f3", "g8f6", "c1f4", "e7e6", "e2e3", "f8d6", "f4g3", "e8g8", "f1d3", "c7c5"] },
+      { name: "English Opening: Reversed Sicilian", styles: "Normal,Carlsen,Karpov", moves: ["c2c4", "e7e5", "b1c3", "g8f6", "g1f3", "b8c6", "g2g3", "f8b4", "f1g2", "e8g8", "e1g1"] },
+      { name: "Reti Opening: Solid Setup", styles: "Normal,Passive,Petrosian,Carlsen", moves: ["g1f3", "d7d5", "c2c4", "e7e6", "g2g3", "g8f6", "f1g2", "f8e7", "e1g1", "e8g8"] },
+    ],
+    _indexed: null,
+
+    _ensureIndex() {
+      if (this._indexed) return this._indexed;
+      const map = new Map();
+      const startState = fenToBoardState(STD_START_FEN);
+      for (let lineOrder = 0; lineOrder < this.lines.length; lineOrder++) {
+        const line = this.lines[lineOrder];
+        let workingBoard = cloneBoard(startState.board);
+        let color = "white";
+        for (let ply = 0; ply < line.moves.length; ply++) {
+          const pHash = pieceHash(workingBoard) + ":" + color;
+          if (!map.has(pHash)) map.set(pHash, []);
+          map.get(pHash).push({
+            lineOrder,
+            line,
+            nextUci: line.moves[ply],
+            replyUci: line.moves[ply + 1] || null,
+            plyIndex: ply,
+          });
+          const mv = this._applyUci(workingBoard, color, line.moves[ply]);
+          if (!mv) break;
+          workingBoard = mv;
+          color = opposite(color);
+        }
+      }
+      this._indexed = map;
+      return map;
+    },
+
+    _applyUci(board, color, uci) {
+      if (typeof uci !== "string" || uci.length < 4) return null;
+      const fromFile = uci.charCodeAt(0) - 96;
+      const fromRank = parseInt(uci[1], 10);
+      const toFile = uci.charCodeAt(2) - 96;
+      const toRank = parseInt(uci[3], 10);
+      const promoMap = { q: "queen", r: "rook", b: "bishop", n: "knight" };
+      const promo = promoMap[uci[4]] || null;
+      if (!inBounds(fromFile, fromRank) || !inBounds(toFile, toRank)) return null;
+      const piece = board[fromRank][fromFile];
+      if (!piece || piece.color !== color) return null;
+      const nextBoard = cloneBoard(board);
+      nextBoard[fromRank][fromFile] = null;
+      if (piece.kind === "pawn" && fromFile !== toFile && !board[toRank][toFile]) {
+        nextBoard[fromRank][toFile] = null;
+      }
+      if (piece.kind === "king" && Math.abs(toFile - fromFile) === 2) {
+        const rFrom = toFile > fromFile ? 8 : 1;
+        const rTo = toFile > fromFile ? 6 : 4;
+        const rook = nextBoard[fromRank][rFrom];
+        nextBoard[fromRank][rFrom] = null;
+        if (rook) nextBoard[fromRank][rTo] = { color: rook.color, kind: rook.kind };
+      }
+      nextBoard[toRank][toFile] = { color: piece.color, kind: promo || piece.kind };
+      return nextBoard;
+    },
+
+    findCandidates(board, selectedSide, options = {}) {
+      if (!this.enabled || !board || !selectedSide) return null;
+      const index = this._ensureIndex();
+      const hits = index.get(pieceHash(board) + ":" + selectedSide);
+      if (!hits || hits.length === 0) return null;
+
+      const styleName = options.style || "Normal";
+      const allowAnyGambit = options.allowGambitsAnyStyle !== false;
+      const aggressive = { Alien: true, Tal: true, Morphy: true, Aggressive: true, Kasparov: true };
+      const solid = { Defensive: true, Passive: true, Petrosian: true, Karpov: true };
+
+      const bestByUci = new Map();
+      let bestGambitInfo = null;
+      let bestGambitPriority = -Infinity;
+      const C1 = getClaude1();
+
+      for (const hit of hits) {
+        let priority = 1000 - hit.lineOrder;
+        if (hit.line.styles && hit.line.styles.includes(styleName)) priority += 500;
+        if (hit.line.gambit) {
+          if (aggressive[styleName]) priority += 450;
+          else if (allowAnyGambit) priority += (styleName === "Normal" ? 220 : 120);
+          else if (solid[styleName]) priority -= 300;
+          else priority -= 80;
+        }
+        const prev = bestByUci.get(hit.nextUci);
+        if (!prev || priority > prev.priority) {
+          const mv = findLegalMoveByUci(board, selectedSide, hit.nextUci, options.meta);
+          if (mv) {
+            const nextBoard = mv._nextBoard || applyMoveObj(board, mv);
+            const reply = hit.replyUci ? findLegalMoveByUci(nextBoard, opposite(selectedSide), hit.replyUci, null) : null;
+            let evalScore = materialBalance(nextBoard);
+            if (C1 && !C1.isRunning()) {
+              const s = C1.evaluate(boardToFen(nextBoard, opposite(selectedSide), null), styleName);
+              if (typeof s === "number") evalScore = s;
+            }
+            const cand = {
+              move: mv,
+              reply,
+              score: evalScore,
+              depth: 0,
+              book: true,
+              gambit: hit.line.gambit === true,
+              opening: hit.line.name,
+              repertoire: this.repertoireName,
+              linePly: hit.plyIndex,
+              line: reply ? [moveToCoordinates(mv), moveToCoordinates(reply)] : [moveToCoordinates(mv)],
+            };
+            bestByUci.set(hit.nextUci, { candidate: cand, priority });
+            if (hit.line.gambit && priority > bestGambitPriority) {
+              bestGambitPriority = priority;
+              bestGambitInfo = { uci: hit.nextUci, name: hit.line.name };
+            }
+          }
+        }
+      }
+
+      const ranked = Array.from(bestByUci.values()).sort((a, b) => b.priority - a.priority);
+      if (ranked.length === 0) return null;
+
+      const candidates = ranked.slice(0, TOP_MOVE_COUNT).map((x) => x.candidate);
+      return {
+        candidates,
+        info: {
+          depth: 0,
+          nodes: 0,
+          elapsed: 0,
+          timedOut: false,
+          provider: "Opening Book",
+          book: true,
+          opening: candidates[0].opening,
+          openingName: candidates[0].opening,
+          gambit: bestGambitInfo,
+          gambitPlayed: candidates[0].gambit === true,
+          repertoire: this.repertoireName,
+          tacticalVerified: true,
+        },
+      };
+    },
+  };
+
+  function pieceMatches(board, sq, color, kind) {
+    const c = squareCoordinates(sq);
+    if (!c) return false;
+    const p = board[c.rank][c.file];
+    return !!(p && p.color === color && p.kind === kind);
+  }
+
+  function detectOpening(board, sideToMove, fen) {
+    if (!board) return "Waiting for position";
+    const C1 = getClaude1();
+    if (C1 && !C1.isRunning() && fen) {
+      const bookName = C1.openingName(fen);
+      if (bookName) return bookName;
+    }
+    const bookRes = OpeningBook.findCandidates(board, sideToMove || "white", {});
+    if (bookRes && bookRes.candidates && bookRes.candidates[0]) {
+      return bookRes.candidates[0].opening;
+    }
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "c5", "black", "pawn")) return "Sicilian Defense";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e6", "black", "pawn")) return "French Defense";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "c6", "black", "pawn")) return "Caro-Kann Defense";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "d5", "black", "pawn")) return "Scandinavian Defense";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "f6", "black", "knight") && pieceMatches(board, "c4", "white", "pawn") && pieceMatches(board, "e6", "black", "pawn") && pieceMatches(board, "g3", "white", "pawn")) return "Catalan Opening";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "f6", "black", "knight") && pieceMatches(board, "c4", "white", "pawn") && pieceMatches(board, "e6", "black", "pawn") && pieceMatches(board, "b4", "black", "bishop")) return "Nimzo-Indian Defense";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "f6", "black", "knight") && pieceMatches(board, "c4", "white", "pawn") && pieceMatches(board, "g6", "black", "pawn") && pieceMatches(board, "d5", "black", "pawn")) return "Grunfeld Defense";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "d5", "black", "pawn") && pieceMatches(board, "c4", "white", "pawn") && pieceMatches(board, "c6", "black", "pawn")) return "Slav Defense";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "d5", "black", "pawn") && pieceMatches(board, "c4", "white", "pawn")) return "Queen's Gambit";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "f5", "black", "pawn")) return "Dutch Defense";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn") && pieceMatches(board, "f4", "white", "pawn")) return "King's Gambit";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn") && pieceMatches(board, "c3", "white", "knight")) return "Vienna Game";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn") && pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "f6", "black", "knight")) return "Petrov's Defense";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn") && pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "c6", "black", "knight") && pieceMatches(board, "b5", "white", "bishop")) return "Ruy Lopez";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn") && pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "c6", "black", "knight") && pieceMatches(board, "c4", "white", "bishop")) return "Italian Game";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn") && pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "c6", "black", "knight") && pieceMatches(board, "d4", "white", "pawn")) return "Scotch Game";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "f4", "white", "bishop")) return "London System";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "c4", "white", "pawn") && pieceMatches(board, "f6", "black", "knight") && pieceMatches(board, "g6", "black", "pawn")) return "King's Indian Defense";
+    if (pieceMatches(board, "c4", "white", "pawn")) return "English Opening";
+    if (pieceMatches(board, "f3", "white", "knight") && pieceMatches(board, "d5", "black", "pawn")) return "Reti Opening";
+    if (pieceMatches(board, "e4", "white", "pawn") && pieceMatches(board, "e5", "black", "pawn")) return "King's Pawn Game";
+    if (pieceMatches(board, "d4", "white", "pawn") && pieceMatches(board, "d5", "black", "pawn")) return "Queen's Pawn Game";
+    return "Custom / Middlegame Position";
+  }
+
+  // ============================================================================
+  // Tactical Threat Scanner (100% preserved logic)
+  // ============================================================================
+  function scanThreats(board, selectedSide, meta) {
+    if (!board) {
+      return { inCheck: false, attacked: [], hanging: [], targets: [], bestCapture: null };
+    }
+    const enemy = opposite(selectedSide);
+    const attacked = [];
+    const hanging = [];
+    const targets = [];
+
+    for (let r = 1; r <= 8; r++) {
+      for (let f = 1; f <= 8; f++) {
+        const piece = board[r][f];
+        if (!piece) continue;
+        const desc = `${piece.kind.toUpperCase()} on ${squareName(f, r).toUpperCase()}`;
+        const val = PIECE_VALUES[piece.kind] || 0;
+        if (piece.color === selectedSide) {
+          if (isSquareAttacked(board, f, r, enemy)) {
+            attacked.push({ value: val, text: desc, square: squareName(f, r) });
+            if (!isSquareAttacked(board, f, r, selectedSide)) {
+              hanging.push({ value: val, text: desc, square: squareName(f, r) });
+            }
+          }
+        } else if (isSquareAttacked(board, f, r, selectedSide)) {
+          targets.push({ value: val, text: desc, square: squareName(f, r) });
+        }
+      }
+    }
+
+    attacked.sort((a, b) => b.value - a.value);
+    hanging.sort((a, b) => b.value - a.value);
+    targets.sort((a, b) => b.value - a.value);
+
+    let bestCapture = null;
+    let bestCaptureGain = -Infinity;
+    const legal = generateLegalMoves(board, selectedSide, meta);
+    for (const mv of legal) {
+      if (mv.capture) {
+        const gain = (PIECE_VALUES[mv.capture.kind] || 0) - (PIECE_VALUES[mv.piece.kind] || 0) * 0.18;
+        if (gain > bestCaptureGain) {
+          bestCaptureGain = gain;
+          bestCapture = mv;
+        }
+      }
+    }
+
+    return {
+      inCheck: isKingInCheck(board, selectedSide),
+      attacked,
+      hanging,
+      targets,
+      bestCapture,
+      bestCaptureDisplay: bestCapture ? `${moveToDisplay(bestCapture)}   (${moveToNotation(board, bestCapture, legal)})` : null,
+    };
+  }
+
+  // ============================================================================
+  // FairPlay Layer (Advisory-only Pacing, Variance & Self-Test)
+  // ============================================================================
+  const FairPlay = {
+    mode: "Off",
+    modeOrder: ["Off", "Balanced", "Strict"],
+    advisoryOnly: true,
+    modeProfiles: {
+      Off:      { label: "OFF",      bookMin: 0,    bookMax: 0,    baseMin: 0,    baseMax: 0,    complexBonus: 0,    maxHumanLossCp: 0,  varianceChance: 0,    lowClockSec: 0 },
+      Balanced: { label: "BALANCED", bookMin: 0.32, bookMax: 1.25, baseMin: 0.85, baseMax: 2.65, complexBonus: 0.75, maxHumanLossCp: 20, varianceChance: 0.22, lowClockSec: 0.14 },
+      Strict:   { label: "STRICT",   bookMin: 0.55, bookMax: 1.85, baseMin: 1.35, baseMax: 3.90, complexBonus: 1.15, maxHumanLossCp: 35, varianceChance: 0.34, lowClockSec: 0.22 },
+    },
+    lastDelay: 0,
+    lastHumanized: false,
+
+    getProfile(modeOverride) {
+      const m = modeOverride || this.mode || "Off";
+      return { profile: this.modeProfiles[m] || this.modeProfiles.Off, activeMode: m };
+    },
+
+    computeThinkDelay(ctx = {}) {
+      const { profile, activeMode } = this.getProfile(ctx.mode);
+      if (activeMode === "Off") return 0;
+      const u = typeof ctx.randomUnit === "number" ? clamp(ctx.randomUnit, 0, 1) : Math.random();
+      const isSimple = ctx.isBook === true || ctx.isForced === true || (ctx.moveCount != null && ctx.moveCount <= 2);
+      let targetTotal;
+      if (isSimple) {
+        targetTotal = profile.bookMin + (profile.bookMax - profile.bookMin) * u;
+      } else {
+        targetTotal = profile.baseMin + (profile.baseMax - profile.baseMin) * u;
+        if (ctx.sharpPosition) targetTotal += profile.complexBonus * (0.4 + 0.6 * u);
+        if (typeof ctx.ply === "number" && ctx.ply <= 8) targetTotal *= 0.78;
+      }
+      const myClock = ctx.myClock;
+      if (typeof myClock === "number" && myClock > 0) {
+        if (myClock < 8) {
+          targetTotal = Math.min(targetTotal, profile.lowClockSec);
+        } else if (myClock < 25) {
+          targetTotal = Math.min(targetTotal, activeMode === "Strict" ? 1.15 : 0.75);
+        }
+      }
+      const alreadySpent = Number(ctx.searchElapsed) || 0;
+      return Math.max(0, targetTotal - alreadySpent);
+    },
+
+    applyMoveHumanization(board, selectedSide, safeCandidates, info, rngUnit, modeOverride, eloSkillOverride) {
+      this.lastHumanized = false;
+      const { profile, activeMode } = this.getProfile(modeOverride);
+      if (activeMode === "Off" || !safeCandidates || safeCandidates.length < 2) return safeCandidates;
+      if (eloSkillOverride && eloSkillOverride !== "Full") return safeCandidates;
+      if (info && info.book) return safeCandidates;
+
+      const best = safeCandidates[0];
+      if (!best || !best.move) return safeCandidates;
+      const bestRel = relativeCandidateScore(best, selectedSide);
+      if (Math.abs(bestRel) >= MATE_SCORE - 500) return safeCandidates;
+
+      const viable = [];
+      for (let i = 1; i < safeCandidates.length; i++) {
+        const cand = safeCandidates[i];
+        const rel = relativeCandidateScore(cand, selectedSide);
+        const loss = bestRel - rel;
+        if (Math.abs(rel) < MATE_SCORE - 500 && loss <= profile.maxHumanLossCp) {
+          viable.push(cand);
+        }
+      }
+      if (viable.length === 0) return safeCandidates;
+
+      const roll = typeof rngUnit === "number" ? rngUnit : Math.random();
+      if (roll > profile.varianceChance) return safeCandidates;
+
+      const chosen = viable[0];
+      chosen.fairPlayAdjusted = true;
+      this.lastHumanized = true;
+      const reordered = [chosen];
+      for (const c of safeCandidates) {
+        if (c !== chosen) reordered.push(c);
+      }
+      return reordered;
+    },
+
+    runSelfTest() {
+      const failures = [];
+      if (this.advisoryOnly !== true) failures.push("advisoryOnly must remain true");
+      const dOff = this.computeThinkDelay({ mode: "Off", isBook: false, searchElapsed: 0, randomUnit: 0.5 });
+      if (dOff !== 0) failures.push("Off delay expected 0, got " + dOff);
+      const dBal = this.computeThinkDelay({ mode: "Balanced", isBook: false, searchElapsed: 0.1, randomUnit: 0.5 });
+      if (dBal <= 0 || dBal > 3.5) failures.push("Balanced delay out of range: " + dBal);
+      const dLowClock = this.computeThinkDelay({ mode: "Strict", isBook: false, myClock: 5, searchElapsed: 0, randomUnit: 1.0 });
+      if (dLowClock > 0.25) failures.push("Strict low-clock cap failed: " + dLowClock);
+
+      const savedMode = this.mode;
+      this.mode = "Strict";
+      const mateCands = [
+        { move: { fromFile: 1, fromRank: 1, toFile: 1, toRank: 2 }, score: MATE_SCORE - 2 },
+        { move: { fromFile: 2, fromRank: 1, toFile: 2, toRank: 2 }, score: 400 },
+      ];
+      const outMate = this.applyMoveHumanization(null, "white", mateCands, null, 0.0, "Strict", "Full");
+      if (outMate[0] !== mateCands[0]) failures.push("FairPlay dropped a forced mate");
+
+      const wideCands = [
+        { move: { fromFile: 1, fromRank: 1, toFile: 1, toRank: 2 }, score: 100 },
+        { move: { fromFile: 2, fromRank: 1, toFile: 2, toRank: 2 }, score: 40 },
+      ];
+      const outWide = this.applyMoveHumanization(null, "white", wideCands, null, 0.0, "Strict", "Full");
+      if (outWide[0] !== wideCands[0]) failures.push("FairPlay exceeded 35cp tolerance");
+
+      const nearCands = [
+        { move: { fromFile: 1, fromRank: 1, toFile: 1, toRank: 2 }, score: 50 },
+        { move: { fromFile: 2, fromRank: 1, toFile: 2, toRank: 2 }, score: 32 },
+      ];
+      const outNear = this.applyMoveHumanization(null, "white", nearCands, null, 0.05, "Strict", "Full");
+      if (outNear[0] !== nearCands[1]) failures.push("FairPlay failed to select near-equal candidate within tolerance");
+
+      this.mode = savedMode;
+      return {
+        passed: failures.length === 0,
+        failures,
+        summary: failures.length === 0
+          ? "FairPlay self-test PASSED (Off=0s, clock caps, mate guard, <=35cp variance)."
+          : "FairPlay self-test FAILED: " + failures.join("; "),
+      };
+    },
+  };
+
+  // ============================================================================
+  // Score Conversion & Evaluation Helpers (White POV consistently in UI)
+  // ============================================================================
+  function claudeScoreToHub(score, selectedSide) {
+    let hubScore = score;
+    if (Math.abs(score) > 29700) {
+      const plies = Math.max(1, 30000 - Math.abs(score));
+      hubScore = (score > 0 ? 1 : -1) * (MATE_SCORE - plies);
+    }
+    if (selectedSide === "black") hubScore = -hubScore;
+    return hubScore;
+  }
+
+  function formatScore(score) {
+    if (Math.abs(score) >= MATE_SCORE - 500) {
+      return score > 0 ? "WHITE MATE" : "BLACK MATE";
+    }
+    if (Math.abs(score) < 5) return "EQUAL";
+    if (score > 0) return "WHITE +" + (score / 100).toFixed(2);
+    return "BLACK +" + (Math.abs(score) / 100).toFixed(2);
+  }
+
+  function formatScoreCompact(score, selectedSide) {
+    const own = selectedSide === "black" ? -score : score;
+    if (Math.abs(own) >= MATE_SCORE - 500) {
+      const plies = Math.max(1, MATE_SCORE - Math.abs(own));
+      return (own > 0 ? "#" : "-#") + Math.ceil(plies / 2);
+    }
+    return (own >= 0 ? "+" : "") + (own / 100).toFixed(2);
+  }
+
+  // ============================================================================
+  // ReviewSystem Math & Classification Engine
+  // ============================================================================
+  const ReviewHelpers = {
+    sourceOrder: ["Auto", "Stockfish", "Lichess", "Local"],
+
+    winPct(cp) {
+      const clamped = clamp(Number(cp) || 0, -1000, 1000);
+      return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
+    },
+
+    accuracyPct(drop) {
+      return clamp(103.1668 * Math.exp(-0.04354 * (Number(drop) || 0)) - 3.1669, 0, 100);
+    },
+
+    sourceDisplayLabel(mode) {
+      if (mode === "Stockfish") return "STOCKFISH";
+      if (mode === "Lichess") return "LICHESS";
+      if (mode === "Local") return "LOCAL C6";
+      return "AUTO (SF/LI)";
+    },
+
+    apiDataToWhiteScore(d) {
+      if (!d) return 0;
+      const mate = Number(d.mate);
+      if (mate && mate !== 0) {
+        const v = 30000 - Math.abs(mate) * 100;
+        return mate > 0 ? v : -v;
+      }
+      if (d.centipawns !== undefined && d.centipawns !== null && !Number.isNaN(Number(d.centipawns))) {
+        return Number(d.centipawns);
+      }
+      if (typeof d.eval === "number") return Math.round(d.eval * 100);
+      return 0;
+    },
+
+    scoreToHubScore(whiteCp) {
+      if (Math.abs(whiteCp) >= 29000) {
+        const movesToMate = Math.max(1, Math.round((30000 - Math.abs(whiteCp)) / 100));
+        const plies = Math.max(1, movesToMate * 2 - 1);
+        return (whiteCp >= 0 ? 1 : -1) * (MATE_SCORE - plies);
+      }
+      return whiteCp;
+    },
+
+    formatWhiteEval(whiteCp) {
+      if (Math.abs(whiteCp) >= 29000) {
+        const m = Math.max(1, Math.round((30000 - Math.abs(whiteCp)) / 100));
+        return (whiteCp >= 0 ? "+#" : "-#") + String(m);
+      }
+      const val = (whiteCp || 0) / 100;
+      return (val >= 0 ? "+" : "") + val.toFixed(2);
+    },
+
+    pieceAtFen(fen, sq) {
+      if (typeof fen !== "string" || typeof sq !== "string" || sq.length < 2) return null;
+      const file = sq.toLowerCase().charCodeAt(0) - 96;
+      const rank = parseInt(sq[1], 10);
+      if (!rank || file < 1 || file > 8 || rank < 1 || rank > 8) return null;
+      const placement = fen.split(" ")[0];
+      if (!placement) return null;
+      const rows = placement.split("/");
+      const row = rows[8 - rank];
+      if (!row) return null;
+      let f = 1;
+      for (let i = 0; i < row.length; i++) {
+        const ch = row[i];
+        const n = Number(ch);
+        if (n >= 1 && n <= 8) {
+          f += n;
+        } else {
+          if (f === file) return ch.toLowerCase();
+          f++;
+        }
+      }
+      return null;
+    },
+
+    isTacticalSacrifice(uci, fenBefore, fenAfter, replyUci) {
+      if (typeof uci !== "string" || uci.length < 4) return false;
+      const fromSq = uci.slice(0, 2).toLowerCase();
+      const toSq = uci.slice(2, 4).toLowerCase();
+      const movedPiece = this.pieceAtFen(fenBefore, fromSq);
+      const mvVal = movedPiece ? (PIECE_VAL_REVIEW[movedPiece] || 0) : 0;
+      if (mvVal < 3) return false;
+      const takenPiece = this.pieceAtFen(fenBefore, toSq);
+      const capVal = takenPiece ? (PIECE_VAL_REVIEW[takenPiece] || 0) : 0;
+      if (capVal >= mvVal) return false;
+      if (replyUci && replyUci.slice(2, 4).toLowerCase() === toSq && (mvVal - capVal) >= 2) {
+        return true;
+      }
+      const stateAfter = fenToBoardState(fenAfter);
+      if (stateAfter) {
+        const moverColor = opposite(stateAfter.turn);
+        const coords = squareCoordinates(toSq);
+        if (coords && isSquareAttacked(stateAfter.board, coords.file, coords.rank, stateAfter.turn)) {
+          if (!isSquareAttacked(stateAfter.board, coords.file, coords.rank, moverColor) && (mvVal - capVal) >= 2) {
+            return true;
+          }
+        }
+      }
+      return false;
+    },
+
+    buildPositions(startFen, ucis, cachedSans) {
+      const C1 = getClaude1();
+      if (!C1) return null;
+      const start = startFen || STD_START_FEN;
+      const fens = [start];
+      const legalCounts = [(C1.legalMoves(start) || []).length];
+      const sans = [];
+      let curFen = start;
+
+      for (let i = 0; i < (ucis || []).length; i++) {
+        const raw = String(ucis[i] || "").toLowerCase();
+        let nextFen = C1.applyMove(curFen, raw);
+        let usedUci = raw;
+        if (!nextFen) {
+          const norm = normalizeCastlingUci(null, null, raw);
+          nextFen = C1.applyMove(curFen, norm);
+          if (nextFen) usedUci = norm;
+        }
+        if (!nextFen) break;
+        const san = (cachedSans && cachedSans[i]) || C1.moveToSan(curFen, usedUci) || usedUci;
+        sans.push(san);
+        fens.push(nextFen);
+        legalCounts.push((C1.legalMoves(nextFen) || []).length);
+        curFen = nextFen;
+      }
+      return { fens, legalCounts, sans };
+    },
+
+    localEvalPosition(fen, onlyMoves, evalOpts) {
+      const C1 = getClaude1();
+      if (!C1 || C1.isRunning()) return null;
+      const fast = !evalOpts || evalOpts.fast !== false;
+      const res = C1.search({
+        fen,
+        timeLimit: fast ? 0.16 : 0.36,
+        softLimit: fast ? 0.085 : 0.20,
+        minDepth: 4,
+        maxDepth: fast ? 12 : 16,
+        multiPV: onlyMoves ? 1 : 2,
+        style: "Normal",
+        useBook: false,
+        qchecks: true,
+        singular: !fast,
+        onlyMoves: onlyMoves || null,
+      });
+      if (!res || !res.lines || res.lines.length === 0) return null;
+      const whiteToMove = (fen.split(" ")[1] || "w") === "w";
+      const lineToApi = (line) => {
+        const out = {
+          move: String(line.uci || "").toLowerCase(),
+          depth: res.depth || line.depth || 0,
+          pv: line.pv,
+          source: "Claude 6.0 Local",
+        };
+        if (Math.abs(line.score) > 29700) {
+          const n = Math.max(1, Math.ceil((30000 - Math.abs(line.score)) / 2));
+          const m = line.score > 0 ? n : -n;
+          out.mate = whiteToMove ? m : -m;
+        } else {
+          out.centipawns = whiteToMove ? line.score : -line.score;
+        }
+        return out;
+      };
+      const primary = lineToApi(res.lines[0]);
+      const secondWhiteCp = (!onlyMoves && res.lines.length >= 2) ? this.apiDataToWhiteScore(lineToApi(res.lines[1])) : null;
+      return { primary, secondWhiteCp };
+    },
+
+    evalGameBatch({ startFen, ucis, sans, cachedEvals, existingPlies }, onPly, shouldCancel) {
+      const built = this.buildPositions(startFen, ucis, sans);
+      if (!built) return null;
+      const total = ucis.length;
+      const fens = built.fens;
+      const legalCounts = built.legalCounts;
+      const cleanSans = built.sans;
+
+      // Persistent map of fen -> { primary, secondWhiteCp } across all N+1 unique positions
+      const posCache = new Map(cachedEvals ? Object.entries(cachedEvals) : []);
+      const plies = new Array(total).fill(null);
+
+      // Preserve pre-evaluated plies from live review
+      if (Array.isArray(existingPlies)) {
+        for (let i = 0; i < total; i++) {
+          if (existingPlies[i] && existingPlies[i].uci === ucis[i]) {
+            plies[i] = existingPlies[i];
+          }
+        }
+      }
+
+      const evalPos = (fenIdx) => {
+        const fen = fens[fenIdx];
+        if (!fen) return null;
+        if (posCache.has(fen)) return posCache.get(fen);
+        const ev = this.localEvalPosition(fen, null, { fast: true });
+        if (ev) posCache.set(fen, ev);
+        return ev;
+      };
+
+      for (let ply = 1; ply <= total; ply++) {
+        if (shouldCancel && shouldCancel()) break;
+        if (plies[ply - 1]) {
+          if (onPly) onPly({ ply, total, rec: plies[ply - 1], fenAfter: fens[ply], evalAfterCache: null });
+          continue;
+        }
+
+        const fenBefore = fens[ply - 1];
+        const fenAfter = fens[ply];
+        const legalBefore = legalCounts[ply - 1] || 0;
+        const legalAfter = legalCounts[ply] || 0;
+
+        let beforeRes = null;
+        let afterRes = null;
+
+        if (legalBefore > 1) {
+          beforeRes = evalPos(ply - 1);
+          if (shouldCancel && shouldCancel()) break;
+          if (legalAfter > 0) {
+            afterRes = evalPos(ply);
+          }
+        } else if (legalAfter > 0 && ply < total && (legalCounts[ply] || 0) > 1) {
+          // Next ply will need fens[ply] anyway; harmless if cached, optional otherwise
+          afterRes = posCache.get(fenAfter) || null;
+        }
+
+        const prevRec = ply >= 2 ? plies[ply - 2] : null;
+        const rec = this.classifyPlyWithEvalData({
+          ply,
+          uci: ucis[ply - 1],
+          fenBefore,
+          fenAfter,
+          legalBefore,
+          legalAfter,
+          prevRec,
+          san: cleanSans[ply - 1],
+          d0: beforeRes && beforeRes.primary,
+          d1: afterRes ? afterRes.primary : null,
+          secondWhiteCp: beforeRes ? beforeRes.secondWhiteCp : null,
+          backendLabel: "Claude 6.0 Local",
+        });
+
+        if (rec) {
+          plies[ply - 1] = rec;
+          if (onPly) {
+            onPly({
+              ply,
+              total,
+              rec,
+              fenBefore,
+              fenAfter,
+              beforeRes,
+              afterRes,
+            });
+          }
+        }
+      }
+
+      return {
+        plies,
+        fens,
+        sans: cleanSans,
+        legalCounts,
+        cancelled: !!(shouldCancel && shouldCancel()),
+      };
+    },
+
+    classifyPlyWithEvalData({ ply, uci, fenBefore, fenAfter, legalBefore, legalAfter, prevRec, san, d0, d1, secondWhiteCp, backendLabel }) {
+      const mover = (ply % 2 === 1) ? 1 : -1;
+      const rec = {
+        ply,
+        uci: String(uci || "").toLowerCase(),
+        san: san || uci,
+        mover,
+        drop: 0,
+        cls: "good",
+        evalAfter: 0,
+        evalBefore: 0,
+        bestUci: d0 && d0.move ? String(d0.move).toLowerCase() : null,
+        pv: d0 && d0.pv ? d0.pv : null,
+        source: (d0 && d0.source) || backendLabel || "Claude 6.0 Local",
+      };
+
+      if (legalBefore <= 1) {
+        rec.evalAfter = d1 ? this.apiDataToWhiteScore(d1) : (prevRec ? prevRec.evalAfter : 0);
+        rec.cls = "forced";
+        return rec;
+      }
+      if (!d0) return null;
+
+      const s0 = this.apiDataToWhiteScore(d0);
+      rec.evalBefore = s0;
+
+      if (legalAfter === 0) {
+        const st = fenToBoardState(fenAfter);
+        const oppColor = mover === 1 ? "black" : "white";
+        if (st && isKingInCheck(st.board, oppColor)) {
+          rec.evalAfter = mover === 1 ? 29900 : -29900;
+          rec.cls = "best";
+        } else {
+          rec.evalAfter = 0;
+          rec.cls = "good";
+        }
+        return rec;
+      }
+      if (!d1) return null;
+
+      const s1 = this.apiDataToWhiteScore(d1);
+      rec.evalAfter = s1;
+
+      const before = this.winPct(mover === 1 ? s0 : -s0);
+      const after = this.winPct(mover === 1 ? s1 : -s1);
+      const drop = Math.max(0, before - after);
+      const best = String(d0.move || "").toLowerCase();
+      const isBest = rec.uci === best || drop <= 0.35;
+
+      rec.drop = drop;
+      rec.winBefore = before;
+      rec.winAfter = after;
+
+      const C1 = getClaude1();
+      const isBookAfter = ply <= 8 && drop <= 1.2 && C1 && !C1.isRunning() && !!C1.openingName(fenAfter);
+
+      if (drop < 2.2 && before < 85 && after >= 42 && this.isTacticalSacrifice(rec.uci, fenBefore, fenAfter, d1.move)) {
+        rec.cls = "brilliant";
+      } else if (isBest) {
+        rec.cls = "best";
+        if ((rec.uci === best || drop <= 0.5) && before < 92 && legalBefore > 2 && secondWhiteCp != null) {
+          const secondWin = this.winPct(mover === 1 ? secondWhiteCp : -secondWhiteCp);
+          if ((before - secondWin) >= 15) rec.cls = "great";
+        }
+      } else if (isBookAfter) {
+        rec.cls = "book";
+      } else if (drop < 2.0) {
+        rec.cls = "excellent";
+      } else if (drop < 10.0) {
+        rec.cls = "good";
+      } else if (drop < 20.0) {
+        rec.cls = "inaccuracy";
+      } else if (drop < 30.0) {
+        rec.cls = "mistake";
+      } else {
+        rec.cls = "blunder";
+      }
+
+      if ((rec.cls === "inaccuracy" || rec.cls === "mistake") && before >= 60 && prevRec &&
+          (prevRec.cls === "mistake" || prevRec.cls === "blunder")) {
+        rec.cls = "miss";
+      }
+
+      return rec;
+    },
+
+    summarise(plies, myColor = 1) {
+      const acc = { 1: { sum: 0, n: 0 }, [-1]: { sum: 0, n: 0 } };
+      const countsAll = {};
+      const countsMine = {};
+      for (const rec of plies || []) {
+        if (!rec) continue;
+        if (rec.cls !== "forced") {
+          const a = acc[rec.mover];
+          if (a) {
+            a.sum += this.accuracyPct(rec.drop);
+            a.n++;
+          }
+        }
+        countsAll[rec.cls] = (countsAll[rec.cls] || 0) + 1;
+        if (rec.mover === myColor) {
+          countsMine[rec.cls] = (countsMine[rec.cls] || 0) + 1;
+        }
+      }
+      return {
+        whiteAcc: acc[1].n > 0 ? (acc[1].sum / acc[1].n) : null,
+        blackAcc: acc[-1].n > 0 ? (acc[-1].sum / acc[-1].n) : null,
+        countsAll,
+        countsMine,
+      };
+    },
+  };
+
+  // ============================================================================
+  // High-Level Position Analysis Pipeline (runs inside Worker or Sandbox)
+  // ============================================================================
+  function claudeLinesToCandidates(board, selectedSide, lines, meta) {
+    const candidates = [];
+    const enemy = opposite(selectedSide);
+    const allLegal = generateLegalMoves(board, selectedSide, meta);
+    for (const line of lines || []) {
+      const move = findLegalMoveByUci(board, selectedSide, line.uci, meta);
+      if (move) {
+        let reply = null;
+        let replySan = null;
+        if (line.pv && line.pv[1]) {
+          const nextBoard = move._nextBoard || applyMoveObj(board, move);
+          reply = findLegalMoveByUci(nextBoard, enemy, line.pv[1], null);
+          if (reply) {
+            replySan = moveToNotation(nextBoard, reply, generateLegalMoves(nextBoard, enemy, null));
+          }
+        }
+        candidates.push({
+          move,
+          uci: moveToCoordinates(move),
+          display: moveToDisplay(move),
+          san: moveToNotation(board, move, allLegal),
+          reply,
+          replyUci: reply ? moveToCoordinates(reply) : null,
+          replyDisplay: reply ? moveToDisplay(reply) : null,
+          replySan,
+          score: claudeScoreToHub(line.score, selectedSide),
+          depth: line.depth,
+          line: line.pv || [line.uci],
+          provider: "Claude 6 Gemini Edition",
+        });
+      }
+    }
+    return candidates;
+  }
+
+  function formatCandidatesForTransport(candidates, board, selectedSide, meta) {
+    const allLegal = generateLegalMoves(board, selectedSide, meta);
+    const best = candidates[0];
+    return candidates.map((c) => {
+      const uci = c.uci || moveToCoordinates(c.move);
+      const nextBoard = c.move._nextBoard || applyMoveObj(board, c.move);
+      const replyMoves = c.reply ? generateLegalMoves(nextBoard, opposite(selectedSide), null) : null;
+      const san = c.san || moveToNotation(board, c.move, allLegal);
+      const arrow = resolveArrowSquares(c.move, board);
+
+      let tag = "CHOICE";
+      if (c.book) tag = "BOOK";
+      else if (c.eloPrimary) tag = "ELO PICK";
+      else if (c.fullStrengthBest) tag = "FULL BEST";
+      else if (best) {
+        const loss = selectedSide === "white" ? (best.score - c.score) : (c.score - best.score);
+        if (loss <= 20) tag = "BEST";
+        else if (loss <= 75) tag = "STRONG";
+        else if (loss <= 180) tag = "PLAYABLE";
+        else tag = "RISKY";
+      }
+
+      return {
+        uci,
+        fromSq: arrow.from,
+        toSq: arrow.to,
+        display: c.display || moveToDisplay(c.move),
+        san,
+        replyUci: c.reply ? (c.replyUci || moveToCoordinates(c.reply)) : null,
+        replyDisplay: c.reply ? (c.replyDisplay || moveToDisplay(c.reply)) : null,
+        replySan: c.reply ? (c.replySan || moveToNotation(nextBoard, c.reply, replyMoves)) : null,
+        score: c.score,
+        depth: c.depth || 0,
+        pv: c.line || [uci],
+        tag,
+        book: !!c.book,
+        gambit: !!c.gambit,
+        opening: c.opening || null,
+        eloPrimary: !!c.eloPrimary,
+        eloLoss: c.eloLoss || 0,
+        eloSkill: c.eloSkill || null,
+        fairPlayAdjusted: !!c.fairPlayAdjusted,
+        safetyWarning: c.safetyWarning || null,
+        provider: c.provider || "Claude 6 Gemini Edition",
+      };
+    });
+  }
+
+  function analyzePosition(opts = {}) {
+    const C1 = getClaude1();
+    const fen = opts.fen || STD_START_FEN;
+    const state = fenToBoardState(fen);
+    if (!state) return { error: "Invalid FEN", candidates: [], info: {} };
+
+    const board = state.board;
+    const selectedSide = opts.side || state.turn;
+    const modeName = opts.mode || "Blitz";
+    const style = opts.style || "Normal";
+    const eloSkill = opts.eloSkill || "Full";
+    const fairPlayMode = opts.fairPlay || "Off";
+    const allowGambitsAnyStyle = opts.allowGambitsAnyStyle !== false;
+    const bestMoveOnly = !!opts.bestMoveOnly;
+    const myClock = typeof opts.myClock === "number" ? opts.myClock : null;
+    const ply = typeof opts.ply === "number" ? opts.ply : 0;
+
+    const threats = scanThreats(board, selectedSide, state);
+    const opening = detectOpening(board, selectedSide, fen);
+
+    // 1) Check OpeningBook first (if on active side & enabled)
+    let rawCandidates = null;
+    let info = null;
+    if (opts.useBook !== false) {
+      const bookHit = OpeningBook.findCandidates(board, selectedSide, {
+        style,
+        allowGambitsAnyStyle,
+        meta: state,
+      });
+      if (bookHit && bookHit.candidates && bookHit.candidates.length > 0) {
+        const filteredBook = filterSafetyCandidates(board, selectedSide, bookHit.candidates, state);
+        if (filteredBook.safe.length > 0) {
+          rawCandidates = filteredBook.safe;
+          info = Object.assign({}, bookHit.info, { safetyRejectedCount: filteredBook.rejected.length });
+        }
+      }
+    }
+
+    // 2) Full Claude 6 Search if no safe book hit
+    if (!rawCandidates) {
+      const mode = ENGINE_MODES[modeName] || ENGINE_MODES.Blitz;
+      const lineCount = bestMoveOnly ? 1 : TOP_MOVE_COUNT;
+      let hardLimit = mode.timeLimit;
+      let softLimit = mode.softLimit;
+      if (typeof opts.timeLimitOverride === "number") {
+        hardLimit = Math.min(hardLimit, opts.timeLimitOverride);
+        softLimit = Math.min(softLimit, hardLimit * 0.42);
+      } else if (!myClock || myClock <= 0) {
+        hardLimit = Math.min(hardLimit, 12.0);
+        softLimit = Math.min(softLimit, 5.2);
+      } else {
+        hardLimit = Math.min(hardLimit, Math.max(0.30, myClock / 11));
+        softLimit = Math.min(softLimit, Math.max(0.10, myClock / 32));
+        if (myClock < 25) { softLimit = Math.min(softLimit, 0.14); hardLimit = Math.min(hardLimit, 0.42); }
+        if (myClock < 8)  { softLimit = 0.06; hardLimit = 0.18; }
+      }
+
+      const res = C1.search({
+        fen,
+        timeLimit: hardLimit,
+        softLimit,
+        maxDepth: mode.maxDepth,
+        minDepth: Math.min(mode.minDepth, (myClock && myClock < 25) ? 2 : mode.minDepth),
+        easyMinDepth: mode.easyMinDepth,
+        easyMargin: mode.easyMargin,
+        easyReduce: mode.easyReduce,
+        qchecks: mode.qchecks,
+        singular: mode.singular,
+        multiPV: lineCount,
+        style,
+        useBook: opts.useBook !== false,
+        alienGambits: opts.alienGambits !== false,
+        allowGambitsAnyStyle,
+        onProgress: opts.onProgress ? (snap) => {
+          const partial = claudeLinesToCandidates(board, selectedSide, snap.lines, state);
+          if (partial.length > 0) {
+            opts.onProgress({
+              candidates: formatCandidatesForTransport(partial, board, selectedSide, state),
+              depth: snap.depth,
+              nodes: snap.nodes,
+              elapsed: snap.elapsed,
+              thinking: true,
+              provider: "Claude 6.0",
+            });
+          }
+        } : null,
+      });
+
+      let parsed = [];
+      if (res && res.lines && res.lines.length > 0) {
+        parsed = claudeLinesToCandidates(board, selectedSide, res.lines, state);
+      }
+
+      // Tactical safety filter
+      let safety = filterSafetyCandidates(board, selectedSide, parsed, state);
+      if (safety.safe.length === 0) {
+        const allLegal = generateLegalMoves(board, selectedSide, state);
+        const fallback = allLegal.map((mv) => {
+          const nb = mv._nextBoard || applyMoveObj(board, mv);
+          return {
+            move: mv,
+            score: C1 && !C1.isRunning() ? C1.evaluate(boardToFen(nb, opposite(selectedSide), null), style) : materialBalance(nb),
+            depth: 1,
+            provider: "Verified local fallback",
+          };
+        });
+        safety = filterSafetyCandidates(board, selectedSide, fallback, state);
+      }
+      rawCandidates = safety.safe;
+      info = {
+        depth: res ? res.depth : 0,
+        nodes: res ? res.nodes : 0,
+        elapsed: res ? res.elapsed : 0,
+        nps: res ? res.nps : 0,
+        timedOut: !!(res && res.timedOut),
+        provider: "Claude 6 Gemini Edition",
+        engine: "Claude 6 Gemini Edition",
+        style,
+        book: !!(res && res.book),
+        opening: (res && res.opening) || opening,
+        openingName: (res && res.opening) || opening,
+        gambit: (res && res.gambit) || null,
+        gambitPlayed: !!(res && res.gambitPlayed),
+        safetyRejectedCount: safety.rejected.length,
+      };
+    }
+
+    // 3) Elo Skill shaping & FairPlay candidate variance + pacing calculation
+    let shaped = applyEloSkill(board, selectedSide, rawCandidates, eloSkill, state);
+    shaped = FairPlay.applyMoveHumanization(board, selectedSide, shaped, info, opts.rngUnit, fairPlayMode, eloSkill);
+    const fairPlayDelaySec = FairPlay.computeThinkDelay({
+      mode: fairPlayMode,
+      isBook: !!(info && info.book),
+      ply,
+      myClock,
+      searchElapsed: info ? info.elapsed : 0,
+      moveCount: shaped.length,
+    });
+
+    const finalList = bestMoveOnly ? shaped.slice(0, 1) : shaped.slice(0, TOP_MOVE_COUNT);
+    const formatted = formatCandidatesForTransport(finalList, board, selectedSide, state);
+
+    let openingTag = null;
+    if (info && info.gambit) {
+      openingTag = { text: String(info.gambit.name).toUpperCase(), uci: normalizeCastlingUci(board, selectedSide, info.gambit.uci), warm: true };
+    } else if (info && info.opening && formatted[0]) {
+      openingTag = { text: String(info.opening).toUpperCase(), uci: formatted[0].uci, warm: false };
+    }
+
+    return {
+      fen,
+      side: selectedSide,
+      candidates: formatted,
+      info: Object.assign({}, info, {
+        fairPlayMode,
+        fairPlayDelaySec,
+        fairPlayHumanized: FairPlay.lastHumanized,
+        eloSkill,
+        opening: info.opening || opening,
+        openingTag,
+      }),
+      threats,
+    };
+  }
+
+  function revalidatePremove(fen, premoveUci, selectedSide) {
+    const C1 = getClaude1();
+    if (!C1) return { status: "error", message: "Engine unavailable" };
+    const uci = String(premoveUci || "").toLowerCase();
+    const legal = C1.legalMoves(fen);
+    if (!legal) return { status: "cancel", level: "warning", message: `Premove ${uci} cancelled: invalid position.` };
+    if (!legal.includes(uci)) {
+      return { status: "cancel", level: "danger", message: `Premove ${uci} CANCELLED: no longer legal after opponent's move.` };
+    }
+    const common = {
+      fen, timeLimit: 0.6, softLimit: 0.3, minDepth: 4, multiPV: 1, useBook: false,
+      style: "Normal", qchecks: true, singular: false,
+    };
+    const best = C1.search(common);
+    if (!best || !best.lines || !best.lines[0]) return { status: "unknown", message: "Revalidation skipped." };
+    let mine;
+    if (best.lines[0].uci === uci) {
+      mine = best.lines[0];
+    } else {
+      const forced = C1.search(Object.assign({}, common, { onlyMoves: [uci] }));
+      mine = forced && forced.lines && forced.lines[0];
+    }
+    if (!mine) return { status: "unknown", message: "Revalidation skipped." };
+    let loss = best.lines[0].score - mine.score;
+    if (Math.abs(best.lines[0].score) > 29000 && Math.abs(mine.score) < 29000) loss = 9999;
+
+    const bestUci = best.lines[0].uci;
+    if (loss <= 40) {
+      return { status: "safe", level: "success", loss, bestUci, message: `Premove ${uci} is still SAFE (${(loss / 100).toFixed(2)} from best).` };
+    }
+    if (loss <= 120) {
+      return { status: "caution", level: "warning", loss, bestUci, message: `Premove ${uci}: CAUTION — ${(loss / 100).toFixed(2)} worse than ${bestUci}.` };
+    }
+    return { status: "unsafe", level: "danger", loss, bestUci, message: `Premove ${uci} is UNSAFE (${(loss / 100).toFixed(2)} worse) — play ${bestUci} instead.` };
+  }
+
+  function computePonderPremove(fenOpponentTurn, selectedSide, opts = {}) {
+    const C1 = getClaude1();
+    if (!C1) return null;
+    const oppRes = C1.search({
+      fen: fenOpponentTurn,
+      timeLimit: opts.oppTimeLimit || 0.35,
+      softLimit: opts.oppSoftLimit || 0.18,
+      multiPV: 4,
+      style: "Normal",
+      useBook: false,
+      easyMinDepth: 0,
+      qchecks: false,
+      singular: false,
+    });
+    if (!oppRes || !oppRes.lines || oppRes.lines.length === 0) return null;
+
+    const bestScore = oppRes.lines[0].score;
+    const replies = [];
+    let totalWeight = 0;
+    for (const line of oppRes.lines) {
+      if (line.score >= bestScore - 150) {
+        const w = Math.exp((line.score - bestScore) / 70);
+        replies.push({ uci: line.uci, weight: w });
+        totalWeight += w;
+      }
+    }
+    if (totalWeight <= 0) return null;
+    for (const r of replies) r.weight /= totalWeight;
+
+    const plans = {};
+    const cover = {};
+    let covered = 0;
+    const stateP1 = fenToBoardState(fenOpponentTurn);
+
+    for (let i = 0; i < Math.min(3, replies.length); i++) {
+      const reply = replies[i];
+      const fenC = C1.applyMove(fenOpponentTurn, reply.uci);
+      if (!fenC) continue;
+      const res = C1.search({
+        fen: fenC,
+        timeLimit: opts.replyTimeLimit || 0.30,
+        softLimit: opts.replySoftLimit || 0.16,
+        multiPV: TOP_MOVE_COUNT,
+        style: opts.style || "Normal",
+        useBook: false,
+        easyMinDepth: 0,
+        qchecks: true,
+        singular: false,
+      });
+      if (res && res.lines && res.lines.length > 0) {
+        covered += reply.weight;
+        const stC = fenToBoardState(fenC);
+        if (stC) {
+          const cands = claudeLinesToCandidates(stC.board, selectedSide, res.lines, stC);
+          plans[fenC] = {
+            candidates: formatCandidatesForTransport(cands, stC.board, selectedSide, stC),
+            depth: res.depth,
+            opening: res.opening || null,
+            gambit: res.gambit || null,
+          };
+        }
+        const top = res.lines[0].score;
+        for (const l of res.lines) {
+          if (l.score >= top - 30) {
+            cover[l.uci] = (cover[l.uci] || 0) + reply.weight;
+          }
+        }
+      }
+    }
+
+    let bestUci = null;
+    let bestVal = 0;
+    if (covered > 0) {
+      for (const [u, w] of Object.entries(cover)) {
+        const val = w / covered;
+        if (val > bestVal) { bestUci = u; bestVal = val; }
+      }
+    }
+
+    let premove = null;
+    if (bestUci && covered >= 0.70 && bestVal >= 0.75 && stateP1) {
+      const norm = normalizeCastlingUci(stateP1.board, selectedSide, bestUci);
+      const ff = norm.charCodeAt(0) - 96;
+      const fr = parseInt(norm[1], 10);
+      const tf = norm.charCodeAt(2) - 96;
+      const tr = parseInt(norm[3], 10);
+      const piece = stateP1.board[fr] && stateP1.board[fr][ff];
+      if (piece && piece.color === selectedSide) {
+        premove = {
+          uci: norm,
+          fromSq: norm.slice(0, 2),
+          toSq: norm.slice(2, 4),
+          confidence: Math.round(bestVal * 100),
+        };
+      }
+    }
+
+    return { premove, plans };
+  }
+
+  const ClaudeCore = {
+    MATE_SCORE,
+    TOP_MOVE_COUNT,
+    STD_START_FEN,
+    ENGINE_MODES,
+    ENGINE_MODE_ORDER,
+    ELO_SKILL_ORDER,
+    ELO_SKILL_PROFILES,
+    THEME,
+    CLS_STYLES,
+    OpeningBook,
+    FairPlay,
+    ReviewHelpers,
+    // Helpers
+    clamp,
+    opposite,
+    squareName,
+    squareCoordinates,
+    fenToBoardState,
+    boardToFen,
+    boardHash,
+    pieceHash,
+    isSquareAttacked,
+    isKingInCheck,
+    generateLegalMoves,
+    applyMoveObj,
+    moveToCoordinates,
+    moveToDisplay,
+    moveToNotation,
+    normalizeCastlingUci,
+    resolveArrowSquares,
+    findLegalMoveByUci,
+    rebindLegalCandidates,
+    candidatePassesImmediateSafety,
+    filterSafetyCandidates,
+    applyEloSkill,
+    detectOpening,
+    scanThreats,
+    claudeScoreToHub,
+    formatScore,
+    formatScoreCompact,
+    claudeLinesToCandidates,
+    formatCandidatesForTransport,
+    analyzePosition,
+    revalidatePremove,
+    computePonderPremove,
+  };
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = ClaudeCore;
+  }
+  root.ClaudeCore = ClaudeCore;
+})(typeof globalThis !== "undefined" ? globalThis : self);

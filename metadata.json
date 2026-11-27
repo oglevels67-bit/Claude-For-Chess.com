@@ -1,0 +1,6 @@
+{
+  "name": "Claude 5 — Grandmaster Chess Cockpit",
+  "description": "Free, 100% local Claude 6 Gemini Edition chess engine, tactical threat scanner, FairPlay pacing, live/post-game review, and Chrome extension for Chess.com and Lichess.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
