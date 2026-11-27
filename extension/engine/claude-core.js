@@ -1760,7 +1760,7 @@
     const myClock = typeof opts.myClock === "number" ? opts.myClock : null;
     const ply = typeof opts.ply === "number" ? opts.ply : 0;
 
-    const threats = scanThreats(board, selectedSide, state);
+    const threats = opts.skipDiagnostics ? null : scanThreats(board, selectedSide, state);
     const opening = detectOpening(board, selectedSide, fen);
 
     // 1) Check OpeningBook first (if on active side & enabled)
@@ -1787,17 +1787,54 @@
       const lineCount = bestMoveOnly ? 1 : TOP_MOVE_COUNT;
       let hardLimit = mode.timeLimit;
       let softLimit = mode.softLimit;
+      let effMinDepth = mode.minDepth;
+      let effEasyMinDepth = mode.easyMinDepth;
+      let multiPvBudget = null;
+
       if (typeof opts.timeLimitOverride === "number") {
         hardLimit = Math.min(hardLimit, opts.timeLimitOverride);
         softLimit = Math.min(softLimit, hardLimit * 0.42);
       } else if (!myClock || myClock <= 0) {
         hardLimit = Math.min(hardLimit, 12.0);
         softLimit = Math.min(softLimit, 5.2);
+      } else if (myClock > 85) {
+        hardLimit = Math.min(hardLimit, Math.max(0.45, myClock / 14));
+        softLimit = Math.min(softLimit, Math.max(0.16, myClock / 36));
       } else {
-        hardLimit = Math.min(hardLimit, Math.max(0.30, myClock / 11));
-        softLimit = Math.min(softLimit, Math.max(0.10, myClock / 32));
-        if (myClock < 25) { softLimit = Math.min(softLimit, 0.14); hardLimit = Math.min(hardLimit, 0.42); }
-        if (myClock < 8)  { softLimit = 0.06; hardLimit = 0.18; }
+        // Bullet & short-clock scheduling: prioritize fast strong moves without weakening full clocks
+        if (myClock < 8) {
+          hardLimit = Math.min(hardLimit, 0.14);
+          softLimit = Math.min(softLimit, 0.045);
+          effMinDepth = Math.min(effMinDepth, 2);
+          effEasyMinDepth = Math.min(effEasyMinDepth, 3);
+        } else if (myClock < 25) {
+          hardLimit = Math.min(hardLimit, Math.max(0.18, myClock / 48));
+          softLimit = Math.min(softLimit, Math.max(0.06, myClock / 140));
+          effMinDepth = Math.min(effMinDepth, 3);
+          effEasyMinDepth = Math.min(effEasyMinDepth, 4);
+        } else if (myClock <= 60) {
+          hardLimit = Math.min(hardLimit, Math.max(0.32, myClock / 38));
+          softLimit = Math.min(softLimit, Math.max(0.11, myClock / 115));
+          effMinDepth = Math.min(effMinDepth, 4);
+          effEasyMinDepth = Math.min(effEasyMinDepth, 5);
+        } else {
+          hardLimit = Math.min(hardLimit, Math.max(0.42, myClock / 32));
+          softLimit = Math.min(softLimit, Math.max(0.16, myClock / 95));
+          effMinDepth = Math.min(effMinDepth, 5);
+          effEasyMinDepth = Math.min(effEasyMinDepth, 6);
+        }
+
+        if (lineCount > 1) {
+          if (myClock < 35 && eloSkill === "Full" && fairPlayMode === "Off" && !opts.requireMultiPV) {
+            multiPvBudget = 0;
+          } else if (myClock < 35) {
+            multiPvBudget = 0.035;
+          } else if (myClock <= 60) {
+            multiPvBudget = 0.075;
+          } else {
+            multiPvBudget = 0.14;
+          }
+        }
       }
 
       const res = C1.search({
@@ -1805,17 +1842,19 @@
         timeLimit: hardLimit,
         softLimit,
         maxDepth: mode.maxDepth,
-        minDepth: Math.min(mode.minDepth, (myClock && myClock < 25) ? 2 : mode.minDepth),
-        easyMinDepth: mode.easyMinDepth,
+        minDepth: effMinDepth,
+        easyMinDepth: effEasyMinDepth,
         easyMargin: mode.easyMargin,
         easyReduce: mode.easyReduce,
         qchecks: mode.qchecks,
         singular: mode.singular,
         multiPV: lineCount,
+        multiPvBudget,
         style,
         useBook: opts.useBook !== false,
         alienGambits: opts.alienGambits !== false,
         allowGambitsAnyStyle,
+        cancel: opts.cancel || null,
         onProgress: opts.onProgress ? (snap) => {
           const partial = claudeLinesToCandidates(board, selectedSide, snap.lines, state);
           if (partial.length > 0) {
@@ -1908,7 +1947,7 @@
     };
   }
 
-  function revalidatePremove(fen, premoveUci, selectedSide) {
+  function revalidatePremove(fen, premoveUci, selectedSide, opts = {}) {
     const C1 = getClaude1();
     if (!C1) return { status: "error", message: "Engine unavailable" };
     const uci = String(premoveUci || "").toLowerCase();
@@ -1917,9 +1956,18 @@
     if (!legal.includes(uci)) {
       return { status: "cancel", level: "danger", message: `Premove ${uci} CANCELLED: no longer legal after opponent's move.` };
     }
+    const fast = !!opts.fast;
     const common = {
-      fen, timeLimit: 0.6, softLimit: 0.3, minDepth: 4, multiPV: 1, useBook: false,
-      style: "Normal", qchecks: true, singular: false,
+      fen,
+      timeLimit: fast ? 0.18 : 0.45,
+      softLimit: fast ? 0.08 : 0.22,
+      minDepth: fast ? 3 : 4,
+      easyMinDepth: 3,
+      multiPV: 1,
+      useBook: false,
+      style: "Normal",
+      qchecks: true,
+      singular: false,
     };
     const best = C1.search(common);
     if (!best || !best.lines || !best.lines[0]) return { status: "unknown", message: "Revalidation skipped." };
@@ -1944,19 +1992,22 @@
     return { status: "unsafe", level: "danger", loss, bestUci, message: `Premove ${uci} is UNSAFE (${(loss / 100).toFixed(2)} worse) — play ${bestUci} instead.` };
   }
 
-  function computePonderPremove(fenOpponentTurn, selectedSide, opts = {}) {
+  function preparePonder(fenOpponentTurn, selectedSide, opts = {}) {
     const C1 = getClaude1();
     if (!C1) return null;
     const oppRes = C1.search({
       fen: fenOpponentTurn,
-      timeLimit: opts.oppTimeLimit || 0.35,
-      softLimit: opts.oppSoftLimit || 0.18,
-      multiPV: 4,
+      timeLimit: opts.oppTimeLimit || 0.18,
+      softLimit: opts.oppSoftLimit || 0.10,
+      minDepth: 3,
+      multiPV: 3,
+      multiPvBudget: 0.05,
       style: "Normal",
       useBook: false,
       easyMinDepth: 0,
       qchecks: false,
       singular: false,
+      cancel: opts.cancel || null,
     });
     if (!oppRes || !oppRes.lines || oppRes.lines.length === 0) return null;
 
@@ -1972,48 +2023,55 @@
     }
     if (totalWeight <= 0) return null;
     for (const r of replies) r.weight /= totalWeight;
+    const maxReplies = Math.min(opts.maxReplies || 2, replies.length);
+    return { replies: replies.slice(0, maxReplies) };
+  }
 
-    const plans = {};
-    const cover = {};
-    let covered = 0;
-    const stateP1 = fenToBoardState(fenOpponentTurn);
-
-    for (let i = 0; i < Math.min(3, replies.length); i++) {
-      const reply = replies[i];
-      const fenC = C1.applyMove(fenOpponentTurn, reply.uci);
-      if (!fenC) continue;
-      const res = C1.search({
-        fen: fenC,
-        timeLimit: opts.replyTimeLimit || 0.30,
-        softLimit: opts.replySoftLimit || 0.16,
-        multiPV: TOP_MOVE_COUNT,
-        style: opts.style || "Normal",
-        useBook: false,
-        easyMinDepth: 0,
-        qchecks: true,
-        singular: false,
-      });
-      if (res && res.lines && res.lines.length > 0) {
-        covered += reply.weight;
-        const stC = fenToBoardState(fenC);
-        if (stC) {
-          const cands = claudeLinesToCandidates(stC.board, selectedSide, res.lines, stC);
-          plans[fenC] = {
-            candidates: formatCandidatesForTransport(cands, stC.board, selectedSide, stC),
-            depth: res.depth,
-            opening: res.opening || null,
-            gambit: res.gambit || null,
-          };
-        }
-        const top = res.lines[0].score;
-        for (const l of res.lines) {
-          if (l.score >= top - 30) {
-            cover[l.uci] = (cover[l.uci] || 0) + reply.weight;
-          }
+  function stepPonderReply(fenOpponentTurn, reply, selectedSide, plans, cover, opts = {}) {
+    const C1 = getClaude1();
+    if (!C1 || !reply) return 0;
+    const fenC = C1.applyMove(fenOpponentTurn, reply.uci);
+    if (!fenC) return 0;
+    const reqMulti = !!opts.requireMultiPV;
+    const res = C1.search({
+      fen: fenC,
+      timeLimit: opts.replyTimeLimit || 0.16,
+      softLimit: opts.replySoftLimit || 0.09,
+      minDepth: 3,
+      multiPV: TOP_MOVE_COUNT,
+      multiPvBudget: reqMulti ? 0.06 : 0.025,
+      style: opts.style || "Normal",
+      useBook: false,
+      easyMinDepth: 0,
+      qchecks: true,
+      singular: false,
+      cancel: opts.cancel || null,
+    });
+    if (res && res.lines && res.lines.length > 0) {
+      const stC = fenToBoardState(fenC);
+      if (stC) {
+        const cands = claudeLinesToCandidates(stC.board, selectedSide, res.lines, stC);
+        plans[fenC] = {
+          candidates: formatCandidatesForTransport(cands, stC.board, selectedSide, stC),
+          depth: res.depth,
+          style: opts.style || "Normal",
+          opening: res.opening || null,
+          gambit: res.gambit || null,
+        };
+      }
+      const top = res.lines[0].score;
+      for (const l of res.lines) {
+        if (l.score >= top - 30) {
+          cover[l.uci] = (cover[l.uci] || 0) + reply.weight;
         }
       }
+      return reply.weight;
     }
+    return 0;
+  }
 
+  function finalizePonder(fenOpponentTurn, selectedSide, plans, cover, covered) {
+    const stateP1 = fenToBoardState(fenOpponentTurn);
     let bestUci = null;
     let bestVal = 0;
     if (covered > 0) {
@@ -2028,8 +2086,6 @@
       const norm = normalizeCastlingUci(stateP1.board, selectedSide, bestUci);
       const ff = norm.charCodeAt(0) - 96;
       const fr = parseInt(norm[1], 10);
-      const tf = norm.charCodeAt(2) - 96;
-      const tr = parseInt(norm[3], 10);
       const piece = stateP1.board[fr] && stateP1.board[fr][ff];
       if (piece && piece.color === selectedSide) {
         premove = {
@@ -2042,6 +2098,22 @@
     }
 
     return { premove, plans };
+  }
+
+  function computePonderPremove(fenOpponentTurn, selectedSide, opts = {}) {
+    const prep = preparePonder(fenOpponentTurn, selectedSide, opts);
+    if (!prep || !prep.replies || prep.replies.length === 0) return null;
+
+    const plans = {};
+    const cover = {};
+    let covered = 0;
+
+    for (let i = 0; i < prep.replies.length; i++) {
+      if (opts.cancel && opts.cancel()) break;
+      covered += stepPonderReply(fenOpponentTurn, prep.replies[i], selectedSide, plans, cover, opts);
+    }
+
+    return finalizePonder(fenOpponentTurn, selectedSide, plans, cover, covered);
   }
 
   const ClaudeCore = {
@@ -2089,6 +2161,9 @@
     formatCandidatesForTransport,
     analyzePosition,
     revalidatePremove,
+    preparePonder,
+    stepPonderReply,
+    finalizePonder,
     computePonderPremove,
   };
 

@@ -166,7 +166,7 @@ export interface ClaudeCoreAPI {
     premove: { uci: string; fromSq: string; toSq: string; confidence: number } | null;
     plans: Record<string, { candidates: FormattedCandidate[]; depth: number; opening: string | null; gambit: unknown }>;
   } | null;
-  revalidatePremove: (fen: string, uci: string, side: string) => {
+  revalidatePremove: (fen: string, uci: string, side: string, opts?: { fast?: boolean }) => {
     status: string;
     level?: string;
     message: string;

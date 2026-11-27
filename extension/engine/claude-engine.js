@@ -1771,6 +1771,7 @@
   let nodes = 0;
   let stopFlag = false;
   let deadline = 0;
+  let checkMask = 2047;
   let cancelFn = null;
   let searchStart = 0;
   let selDepth = 0;
@@ -1928,7 +1929,7 @@
   // --------------------------------------------------------------------------
   function qsearch(alpha, beta, ply, chk, qd) {
     nodes++;
-    if ((nodes & 2047) === 0) checkLimits();
+    if ((nodes & checkMask) === 0) checkLimits();
     if (stopFlag) return 0;
     if (ply >= MAXPLY) return evaluate(alpha, beta);
     if (half >= 100 || isRepetition()) return drawValue();
@@ -2065,7 +2066,7 @@
     PVLEN[ply] = 0;
     if (depth <= 0) return qsearch(alpha, beta, ply, chk, 0);
     nodes++;
-    if ((nodes & 2047) === 0) checkLimits();
+    if ((nodes & checkMask) === 0) checkLimits();
     if (stopFlag) return 0;
     if (ply > selDepth) selDepth = ply;
 
@@ -2633,11 +2634,12 @@
     selDepth = 0;
     searchStart = getClockSec();
     deadline = searchStart + hardLimit;
+    checkMask = hardLimit <= 0.45 ? 1023 : 2047;
     for (let i = 0; i <= MAXPLY + 2; i++) {
       KILLER1[i] = 0; KILLER2[i] = 0;
     }
     for (let i = 0; i < 32768; i++) {
-      HISTORY[i] = Math.floor(HISTORY[i] / 4);
+      HISTORY[i] >>= 2;
     }
 
     const ordered = rootMoves.map((m) => ({ move: m, score: -INF, order: 0 }));
@@ -2776,19 +2778,25 @@
         const K2 = Math.min(K - 1, others.length);
         const now = getClockSec();
         const used = now - searchStart;
-        const budget = Math.min(hardLimit * 0.5, Math.max(0.04, used * 0.55));
-        let deadline2 = now + budget;
-        if (deadline2 > searchStart + hardLimit + 0.05) deadline2 = searchStart + hardLimit + 0.05;
-        stopFlag = false;
-        deadline = deadline2;
+        let budget = Math.min(hardLimit * 0.5, Math.max(0.04, used * 0.55));
+        if (opts.multiPvBudget != null && opts.multiPvBudget >= 0) {
+          budget = Math.min(budget, opts.multiPvBudget);
+        }
         let top2 = null;
-        const maxD2 = Math.max(2, finalDepth - 1);
-        for (let d = 2; d <= maxD2; d++) {
-          const t = rootMulti(others, d, K2);
-          if (!t) break;
-          top2 = t;
-          sortEntries(others);
-          if (getClockSec() >= deadline2) break;
+        if (budget > 0.006 && !(cancelFn !== null && cancelFn() === true)) {
+          let deadline2 = now + budget;
+          if (deadline2 > searchStart + hardLimit + 0.05) deadline2 = searchStart + hardLimit + 0.05;
+          stopFlag = false;
+          deadline = deadline2;
+          checkMask = budget <= 0.20 ? 1023 : 2047;
+          const maxD2 = Math.max(2, finalDepth - 1);
+          for (let d = 2; d <= maxD2; d++) {
+            const t = rootMulti(others, d, K2);
+            if (!t) break;
+            top2 = t;
+            sortEntries(others);
+            if (getClockSec() >= deadline2) break;
+          }
         }
         if (top2) {
           for (const e of top2) {

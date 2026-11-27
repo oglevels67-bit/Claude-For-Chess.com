@@ -55,18 +55,19 @@
   let lastPly = -1;
   let lastAutoSig = "";
   let lastRectSig = "";
+  let lastNativePremove = false;
   let activeTab = "Analyze";
 
   // Deterministic Move Decision State (arrows ONLY update on committed decisions)
   let committedAnalysis = null; // { fen, turn, candidates, previewIndex, info, committed: true }
   let calculatingState = { active: false, fen: "", depth: 0, serial: 0 };
 
-  // Ponder & Premove state
+  // Ponder & Premove state (visual indicator is never kept on board during opponent turn)
   let ponderState = {
     fenRequested: "",
     plans: {},
-    premove: null,       // shown visually on opponent turn
-    activePremove: null, // armed for turn arrival execution/validation
+    premove: null,
+    activePremove: null, // armed internally until opponent moves (execution or invalidation)
   };
 
   // Execution lock & idempotency guard against duplicate move submissions
@@ -193,7 +194,9 @@
             } else if (type === "ponder") {
               resolve(Core.computePonderPremove(payload.fenOpponentTurn, payload.selectedSide, payload.options || {}));
             } else if (type === "revalidate") {
-              resolve(Core.revalidatePremove(payload.fen, payload.premoveUci, payload.selectedSide));
+              resolve(Core.revalidatePremove(payload.fen, payload.premoveUci, payload.selectedSide, payload.options || {}));
+            } else if (type === "cancelPonder") {
+              resolve({ ok: true });
             } else if (type === "reviewLocal") {
               resolve(Core.ReviewHelpers.localEvalPosition(payload.fen, payload.onlyMoves || null, payload.evalOpts || { fast: true }));
             } else if (type === "reviewBatch") {
@@ -253,7 +256,13 @@
       }
     }
 
-    return { call, request, cancelBatch };
+    function cancelPonder() {
+      if (worker && !workerBroken) {
+        try { worker.postMessage({ id: nextId++, type: "cancelPonder" }); } catch (_) {}
+      }
+    }
+
+    return { call, request, cancelBatch, cancelPonder };
   }
 
   const workerClient = createWorkerClient();
@@ -430,6 +439,7 @@
         executionLock.untilMs = 0;
       }
       if (onDone) onDone(ok);
+      setTimeout(pollTick, 12);
     });
 
     if (!started) {
@@ -525,6 +535,47 @@
     const myClock = cfg.selectedSide === "white" ? snap.whiteClock : snap.blackClock;
     const hasCommittedSameFen = !!(committedAnalysis && committedAnalysis.committed && committedAnalysis.fen === targetFen);
 
+    // Bullet scramble ponder hit: reuse deep pondered plan immediately if style/safety match
+    const ponderPlan = !manual && ponderState.plans ? ponderState.plans[targetFen] : null;
+    if (
+      ponderPlan &&
+      ponderPlan.style === cfg.style &&
+      ponderPlan.depth >= 5 &&
+      myClock && myClock > 0 && myClock < 25 &&
+      cfg.eloSkill === "Full" && cfg.fairPlay === "Off" && !cfg.multiArrowEnabled &&
+      Array.isArray(ponderPlan.candidates) && ponderPlan.candidates.length > 0
+    ) {
+      const topP = ponderPlan.candidates[0];
+      committedAnalysis = {
+        fen: targetFen,
+        turn: snap.turn,
+        candidates: ponderPlan.candidates,
+        previewIndex: 0,
+        info: {
+          depth: ponderPlan.depth,
+          style: cfg.style,
+          opening: ponderPlan.opening || null,
+          gambit: ponderPlan.gambit || null,
+          ponderHit: true,
+        },
+        committed: true,
+      };
+      HUD.setCalculatingState({ calculating: false });
+      HUD.updateCandidates({
+        candidates: committedAnalysis.candidates,
+        previewIndex: 0,
+        selectedSide: cfg.selectedSide,
+        info: committedAnalysis.info,
+        thinking: false,
+        committed: true,
+      });
+      HUD.setStatus(`FINALIZED (Ponder Hit): ${topP.san} (${topP.display}) • Depth ${ponderPlan.depth}`, Core.THEME.success);
+      addLog("FINALIZED", `Ply ${targetPly} (${cfg.selectedSide}): ${topP.san} [${topP.uci}] (Ponder Hit D${ponderPlan.depth})`);
+      renderCurrentOverlay(false);
+      maybeScheduleAutoplay(targetFen, targetPly, committedAnalysis.candidates, committedAnalysis.info);
+      return;
+    }
+
     calculatingState = { active: true, fen: targetFen, depth: 0, serial: mySerial };
     HUD.setCalculatingState({ calculating: true, depth: 0, keepCommitted: hasCommittedSameFen });
     HUD.setStatus(`Calculating ${cfg.engineMode} (${cfg.style})...`, Core.THEME.accent2);
@@ -539,6 +590,8 @@
         fairPlay: cfg.fairPlay,
         allowGambitsAnyStyle: cfg.allowGambitsAnyStyle,
         bestMoveOnly: cfg.bestMoveOnly,
+        requireMultiPV: cfg.multiArrowEnabled,
+        skipDiagnostics: true,
         myClock,
         ply: targetPly,
         useBook: true,
@@ -624,21 +677,22 @@
       const res = await workerClient.request("ponder", {
         fenOpponentTurn,
         selectedSide: cfg.selectedSide,
-        options: { style: cfg.style },
+        options: { style: cfg.style, requireMultiPV: cfg.multiArrowEnabled },
       });
-      if (myPonder !== ponderSerial || !res) return;
+      if (myPonder !== ponderSerial || !res || res.preempted) return;
       if (!lastSnap || lastSnap.fen !== fenOpponentTurn || lastSnap.turn === cfg.selectedSide || lastSnap.over) return;
 
-      ponderState.plans = res.plans || {};
+      ponderState.plans = Object.assign({}, ponderState.plans, res.plans || {});
       const pm = (cfg.premoveEnabled && cfg.ponderEnabled && res.premove)
         ? Object.assign({}, res.premove, { originFen: fenOpponentTurn })
         : null;
-      ponderState.premove = pm;
+      // Keep premove stored internally until opponent moves; NEVER show visual premove arrow/pill while waiting
+      ponderState.premove = null;
       ponderState.activePremove = pm;
       if (pm) {
-        addLog("PONDER", `Armed premove ${pm.uci} (${pm.confidence}% consensus)`);
+        addLog("PONDER", `Premove queued internally: ${pm.uci} (${pm.confidence}% consensus — visual hidden on opponent turn)`);
+        renderCurrentOverlay(false);
       }
-      renderCurrentOverlay(false);
     } catch (_) {}
   }
 
@@ -671,11 +725,43 @@
       return;
     }
 
+    // Fast path: if ponder already verified this exact arrival FEN & best move, execute in 0ms
+    const hitPlan = ponderState.plans && ponderState.plans[targetFen];
+    const hitTop = hitPlan && Array.isArray(hitPlan.candidates) && hitPlan.candidates[0];
+    if (hitTop && hitTop.uci === normUci) {
+      const msg = `Premove ${normUci} verified via Ponder Hit (SAFE).`;
+      HUD.setStatus(msg, Core.THEME.success);
+      addLog("PREMOVE", msg);
+      if (cfg.autoplayEnabled && cfg.enabled && lastSnap && lastSnap.viewPly === null) {
+        const fresh = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null) || lastSnap;
+        if (fresh && fresh.fen === targetFen && fresh.turn === cfg.selectedSide && !fresh.over && !fresh.dragging) {
+          const san = hitTop.san || C1.moveToSan(targetFen, normUci) || normUci;
+          const ok = dispatchMoveLocked(normUci, fresh, "PREMOVE", () => {
+            HUD.setStatus(`Premove EXECUTED: ${san}`, Core.THEME.success);
+          });
+          if (ok) {
+            addLog("PREMOVE", `Executed premove ${san} (${normUci}) immediately!`);
+            return;
+          }
+        }
+      } else {
+        if (cfg.autoAnalyze && lastSnap && lastSnap.fen === targetFen && lastSnap.turn === cfg.selectedSide) {
+          lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
+          runAnalysis(false);
+        }
+        return;
+      }
+    }
+
+    const myClock = cfg.selectedSide === "white" ? snap.whiteClock : snap.blackClock;
+    const isBullet = typeof myClock === "number" && myClock > 0 && myClock < 75;
+
     try {
       const res = await workerClient.request("revalidate", {
         fen: targetFen,
         premoveUci: normUci,
         selectedSide: cfg.selectedSide,
+        options: { fast: isBullet },
       });
       if (myPmSerial !== premoveSerial || !res) return;
       if (!lastSnap || lastSnap.fen !== targetFen || lastSnap.turn !== cfg.selectedSide || lastSnap.over) return;
@@ -1031,9 +1117,7 @@
     const previewIndex = isCommittedMatch ? (committedAnalysis.previewIndex || 0) : 0;
     const openingTag = isCommittedMatch && committedAnalysis.info ? committedAnalysis.info.openingTag : null;
 
-    const premove = (cfg.ponderEnabled && cfg.premoveEnabled && lastSnap.turn !== cfg.selectedSide && !lastSnap.nativePremove)
-      ? ponderState.premove
-      : null;
+    const premove = null;
 
     const liveRec = (cfg.liveReviewEnabled && lastSnap.ply >= 1 && liveReviewState.recs[lastSnap.ply - 1])
       ? liveReviewState.recs[lastSnap.ply - 1]
@@ -1121,7 +1205,10 @@
 
     const rectSig = `${Math.round(snap.rect.left)}:${Math.round(snap.rect.top)}:${Math.round(snap.rect.width)}:${snap.flipped}`;
     const sessionChanged = snap.sessionId !== lastSessionId;
-    const gameRestarted = lastPly > 1 && snap.ply <= 1;
+    const isStartPlacement = snap.pieceCount >= 30 && snap.placement === "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+    const gameRestarted = lastPly > 2 && snap.ply <= 1 && isStartPlacement;
+    const nativePremoveChanged = snap.nativePremove !== lastNativePremove;
+    lastNativePremove = snap.nativePremove;
 
     lastSnap = snap;
 
@@ -1136,6 +1223,12 @@
       lastFen = "";
       lastPly = snap.ply;
       resetForNewGame(snap, `Detected ${snap.site} session (${snap.myColor})`);
+    }
+
+    // Immediately clear any stale board overlay the moment user places a native premove on opponent turn
+    if (nativePremoveChanged && snap.nativePremove && snap.turn !== cfg.selectedSide) {
+      committedAnalysis = null;
+      Overlay.clear();
     }
 
     const fenChanged = snap.fen !== lastFen;
@@ -1174,22 +1267,25 @@
         runLiveReviewForPly(snap, snap.ply);
       }
 
-      // Opponent turn -> ponder; My turn -> validate/execute armed premove if any
+      // Opponent turn -> clear previous queued premove from older turn and ponder; My turn -> preempt ponder & execute queued premove
       if (snap.turn !== cfg.selectedSide && !snap.over && snap.viewPly === null) {
+        ponderState.premove = null;
         ponderState.activePremove = null;
         runPonder(snap.fen);
       } else if (snap.turn === cfg.selectedSide && !snap.over && snap.viewPly === null) {
+        workerClient.cancelPonder();
+        ponderSerial++;
         const queued = ponderState.activePremove || ponderState.premove;
         ponderState.premove = null;
         ponderState.activePremove = null;
-        if (queued && queued.uci && cfg.enabled && cfg.ponderEnabled && cfg.premoveEnabled) {
+        if (queued && queued.uci && queued.originFen !== snap.fen && cfg.enabled && cfg.ponderEnabled && cfg.premoveEnabled) {
           handledByPremove = true;
           handleArrivalPremove(snap, queued);
         }
       }
     }
 
-    if (fenChanged || rectSig !== lastRectSig) {
+    if (fenChanged || rectSig !== lastRectSig || nativePremoveChanged) {
       lastRectSig = rectSig;
       renderCurrentOverlay(false);
     }
@@ -1457,8 +1553,8 @@
     });
 
     addLog("BOOT", "Claude 6 Gemini Edition mounted (100% local MV3).");
-    setInterval(pollTick, 80);
-    setTimeout(pollTick, 120);
+    setInterval(pollTick, 55);
+    setTimeout(pollTick, 90);
   }
 
   mountEverything();

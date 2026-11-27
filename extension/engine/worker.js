@@ -14,6 +14,7 @@
 
   let activeBatchId = null;
   let cancelledBatches = new Set();
+  let ponderSeq = 0;
 
   self.onmessage = function (event) {
     const msg = event && event.data;
@@ -28,6 +29,12 @@
         return;
       }
 
+      if (type === "cancelPonder") {
+        ponderSeq++;
+        if (id != null) self.postMessage({ id, type: "result", data: { ok: true } });
+        return;
+      }
+
       if (type === "cancelBatch") {
         if (payload && payload.batchId != null) {
           cancelledBatches.add(payload.batchId);
@@ -39,6 +46,7 @@
       }
 
       if (type === "analyze") {
+        ponderSeq++;
         const result = Core.analyzePosition(
           Object.assign({}, payload || {}, {
             onProgress: (snap) => {
@@ -51,17 +59,57 @@
       }
 
       if (type === "ponder") {
-        const res = Core.computePonderPremove(
-          payload.fenOpponentTurn,
-          payload.selectedSide,
-          payload.options || {}
-        );
-        self.postMessage({ id, type: "result", data: res });
+        const myPonderSeq = ++ponderSeq;
+        const fenOpp = payload.fenOpponentTurn;
+        const selectedSide = payload.selectedSide;
+        const opts = payload.options || {};
+
+        const prep = Core.preparePonder(fenOpp, selectedSide, opts);
+        if (!prep || !prep.replies || prep.replies.length === 0) {
+          self.postMessage({ id, type: "result", data: null });
+          return;
+        }
+        if (myPonderSeq !== ponderSeq) {
+          self.postMessage({ id, type: "result", data: { premove: null, plans: {}, preempted: true } });
+          return;
+        }
+
+        const plans = {};
+        const cover = {};
+        let covered = 0;
+        let idx = 0;
+
+        const stepReply = () => {
+          if (myPonderSeq !== ponderSeq) {
+            self.postMessage({ id, type: "result", data: { premove: null, plans: {}, preempted: true } });
+            return;
+          }
+          if (idx >= prep.replies.length) {
+            const finalized = Core.finalizePonder(fenOpp, selectedSide, plans, cover, covered);
+            self.postMessage({ id, type: "result", data: finalized });
+            return;
+          }
+          covered += Core.stepPonderReply(fenOpp, prep.replies[idx], selectedSide, plans, cover, opts);
+          idx++;
+          if (myPonderSeq !== ponderSeq) {
+            self.postMessage({ id, type: "result", data: { premove: null, plans: {}, preempted: true } });
+            return;
+          }
+          if (idx >= prep.replies.length) {
+            const finalized = Core.finalizePonder(fenOpp, selectedSide, plans, cover, covered);
+            self.postMessage({ id, type: "result", data: finalized });
+          } else {
+            setTimeout(stepReply, 0);
+          }
+        };
+
+        setTimeout(stepReply, 0);
         return;
       }
 
       if (type === "revalidate") {
-        const res = Core.revalidatePremove(payload.fen, payload.premoveUci, payload.selectedSide);
+        ponderSeq++;
+        const res = Core.revalidatePremove(payload.fen, payload.premoveUci, payload.selectedSide, payload.options || {});
         self.postMessage({ id, type: "result", data: res });
         return;
       }

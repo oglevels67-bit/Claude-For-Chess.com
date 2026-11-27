@@ -643,9 +643,9 @@
           if (!clickPromotionChoice(site, moverColor, promo)) {
             setTimeout(() => {
               if (!clickPromotionChoice(site, moverColor, promo)) {
-                setTimeout(() => clickPromotionChoice(site, moverColor, promo), 90);
+                setTimeout(() => clickPromotionChoice(site, moverColor, promo), 55);
               }
-            }, 65);
+            }, 45);
           }
         };
 
@@ -668,15 +668,15 @@
               dispatchMouse(tt, "mouseup", toPt.x, toPt.y, 0);
               dispatchMouse(tt, "click", toPt.x, toPt.y, 0);
               handlePromotion();
-              setTimeout(() => onDone && onDone(true), 70);
-            }, 45);
+              setTimeout(() => onDone && onDone(true), 45);
+            }, 32);
           } else {
             handlePromotion();
-            setTimeout(() => onDone && onDone(true), promo ? 90 : 20);
+            setTimeout(() => onDone && onDone(true), promo ? 65 : 10);
           }
-        }, 55);
-      }, 22);
-    }, 18);
+        }, 36);
+      }, 12);
+    }, 10);
 
     return true;
   }
