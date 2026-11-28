@@ -1,4 +1,4 @@
-// Claude 5 — Board Overlay & ReviewAnimator Renderer (SVG + Review Morph Animations)
+// Claude 7 — Board Overlay & ReviewAnimator Renderer (SVG + Review Morph Animations)
 (function (root) {
   "use strict";
 
@@ -294,7 +294,7 @@
 
   function buildLiveSignature({ rect, flipped, candidates, previewIndex, highlightsEnabled, arrowEnabled, multiArrowEnabled, bestMoveOnly, premove, openingTag, liveRec }) {
     const cList = (candidates || []).map((c) => (c && c.uci ? `${c.fromSq}-${c.toSq}` : "")).join(",");
-    const pStr = premove && premove.uci ? `${premove.fromSq}-${premove.toSq}` : "";
+    const pStr = premove && premove.uci ? `${premove.fromSq}-${premove.toSq}:${premove.category || ""}` : "";
     const oStr = openingTag && openingTag.uci ? `${openingTag.uci}:${openingTag.text}:${!!openingTag.warm}` : "";
     const lStr = liveRec && liveRec.uci ? `${liveRec.uci}:${liveRec.cls}:${liveRec.ply || 0}` : "";
     return `LIVE|${Math.round(rect.width)}x${Math.round(rect.height)}|${!!flipped}|${cList}|${previewIndex || 0}|${!!highlightsEnabled}|${!!arrowEnabled}|${!!multiArrowEnabled}|${!!bestMoveOnly}|${pStr}|${oStr}|${lStr}`;
@@ -402,7 +402,9 @@
         pill.style.background = THEME.premove;
         pill.style.color = "#fff";
         pill.style.zIndex = "35";
-        pill.textContent = "PREMOVE";
+        const catMap = { FORCED_MATE: "MATE", RECAPTURE: "RECAP", FORCED_RESPONSE: "FORCED", OPENING_BOOK: "BOOK" };
+        const catShort = premove.category && catMap[premove.category] ? catMap[premove.category] : "";
+        pill.textContent = catShort ? `PREMOVE • ${catShort}` : "PREMOVE";
         layerEl.appendChild(pill);
       }
     }

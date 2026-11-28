@@ -1,4 +1,4 @@
-// Claude 6 Gemini Edition — Dedicated Search Web Worker
+// Claude 7 — Dedicated Search Web Worker
 // Loaded either directly or via Blob importScripts() inside Chess.com / Lichess tabs
 (function () {
   "use strict";
@@ -85,7 +85,7 @@
             return;
           }
           if (idx >= prep.replies.length) {
-            const finalized = Core.finalizePonder(fenOpp, selectedSide, plans, cover, covered);
+            const finalized = Core.finalizePonder(fenOpp, selectedSide, plans, cover, covered, opts);
             self.postMessage({ id, type: "result", data: finalized });
             return;
           }
@@ -96,7 +96,7 @@
             return;
           }
           if (idx >= prep.replies.length) {
-            const finalized = Core.finalizePonder(fenOpp, selectedSide, plans, cover, covered);
+            const finalized = Core.finalizePonder(fenOpp, selectedSide, plans, cover, covered, opts);
             self.postMessage({ id, type: "result", data: finalized });
           } else {
             setTimeout(stepReply, 0);
@@ -209,7 +209,7 @@
             d0: beforeRes && beforeRes.primary,
             d1: afterRes ? afterRes.primary : null,
             secondWhiteCp: beforeRes ? beforeRes.secondWhiteCp : null,
-            backendLabel: "Claude 6.0 Local",
+            backendLabel: "Claude 7.0 Local",
           });
 
           if (rec) {

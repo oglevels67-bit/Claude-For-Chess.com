@@ -1,5 +1,4 @@
-// Claude 6 Gemini Edition — Core Architecture, FairPlay, Tactical Safety, Threats, Book & Review System
-// Ported faithfully from Claude5_RoChess.lua (v6.0 Gemini Edition)
+// Claude 7 Engine — Core Architecture, FairPlay, Tactical Safety, Threats, Book & Review System
 (function (root) {
   "use strict";
 
@@ -18,9 +17,9 @@
   const PROMOTION_PIECES = ["queen", "rook", "bishop", "knight"];
 
   const ENGINE_MODES = {
-    Instant: { timeLimit: 1.40, softLimit: 0.48, maxDepth: 30, minDepth: 6, easyMinDepth: 7, easyMargin: 150, easyReduce: 2, qchecks: false, singular: false },
-    Blitz:   { timeLimit: 4.80, softLimit: 1.65, maxDepth: 38, minDepth: 7, easyMinDepth: 9, easyMargin: 190, easyReduce: 1, qchecks: true,  singular: true  },
-    Deep:    { timeLimit: 15.00, softLimit: 5.60, maxDepth: 50, minDepth: 8, easyMinDepth: 11, easyMargin: 260, easyReduce: 1, qchecks: true,  singular: true  },
+    Instant: { timeLimit: 0.50, softLimit: 0.22, maxDepth: 32, minDepth: 6, easyMinDepth: 6, easyMargin: 135, easyReduce: 2, qchecks: false, singular: false },
+    Blitz:   { timeLimit: 4.80, softLimit: 1.65, maxDepth: 40, minDepth: 7, easyMinDepth: 9, easyMargin: 175, easyReduce: 1, qchecks: true,  singular: true  },
+    Deep:    { timeLimit: 15.00, softLimit: 5.60, maxDepth: 52, minDepth: 8, easyMinDepth: 11, easyMargin: 240, easyReduce: 1, qchecks: true,  singular: true  },
   };
   const ENGINE_MODE_ORDER = ["Instant", "Blitz", "Deep"];
 
@@ -78,69 +77,69 @@
     Expert: {
       label: "EXPERT",
       minimumLoss: 0,
-      maximumLoss: 28,
-      maxAllowedLoss: 48,
-      estimated: "2200+",
+      maximumLoss: 12,
+      maxAllowedLoss: 22,
+      estimated: "2450+",
       qualitySafe: true,
-      poolSize: 8,
-      bookMaxPly: 10,
+      poolSize: 4,
+      bookMaxPly: 14,
       maxDepthCap: null,
       qchecks: true,
       singular: true,
-      appealWeight: 0.25,
+      appealWeight: 0.16,
     },
     Advanced: {
       label: "ADVANCED",
-      minimumLoss: 16,
-      maximumLoss: 75,
-      maxAllowedLoss: 130,
-      estimated: "1800-ish",
+      minimumLoss: 4,
+      maximumLoss: 34,
+      maxAllowedLoss: 65,
+      estimated: "2050+",
       qualitySafe: true,
-      poolSize: 16,
-      bookMaxPly: 6,
-      maxDepthCap: 5,
+      poolSize: 6,
+      bookMaxPly: 10,
+      maxDepthCap: 8,
       qchecks: true,
       singular: true,
-      appealWeight: 0.25,
+      appealWeight: 0.20,
     },
     Intermediate: {
       label: "INTERMEDIATE",
-      minimumLoss: 45,
-      maximumLoss: 150,
-      maxAllowedLoss: 230,
-      estimated: "1400-ish",
-      poolSize: 24,
-      bookMaxPly: 4,
-      maxDepthCap: 3,
+      minimumLoss: 16,
+      maximumLoss: 75,
+      maxAllowedLoss: 130,
+      estimated: "1650-ish",
+      poolSize: 9,
+      bookMaxPly: 7,
+      maxDepthCap: 5,
       qchecks: true,
-      singular: false,
-      appealWeight: 0.30,
+      singular: true,
+      appealWeight: 0.24,
     },
     Casual: {
       label: "CASUAL",
-      minimumLoss: 95,
-      maximumLoss: 255,
-      maxAllowedLoss: 380,
-      estimated: "1000-ish",
-      poolSize: 32,
+      minimumLoss: 36,
+      maximumLoss: 135,
+      maxAllowedLoss: 215,
+      estimated: "1250-ish",
+      poolSize: 12,
+      bookMaxPly: 4,
+      maxDepthCap: 4,
+      qchecks: false,
+      singular: false,
+      appealWeight: 0.28,
+    },
+    Beginner: {
+      label: "BEGINNER",
+      minimumLoss: 75,
+      maximumLoss: 215,
+      maxAllowedLoss: 320,
+      estimated: "850-ish",
+      poolSize: 15,
       bookMaxPly: 2,
       maxDepthCap: 2,
       qchecks: false,
       singular: false,
-      appealWeight: 0.35,
-    },
-    Beginner: {
-      label: "BEGINNER",
-      minimumLoss: 150,
-      maximumLoss: 420,
-      maxAllowedLoss: 580,
-      estimated: "600-ish",
-      poolSize: 40,
-      bookMaxPly: 0,
-      maxDepthCap: 1,
-      qchecks: false,
-      singular: false,
-      appealWeight: 0.40,
+      appealWeight: 0.32,
     },
   };
 
@@ -927,19 +926,19 @@
     const seed = hashText(`${boardHash(board, selectedSide)}:${metaKey}:${selectedSide}:${eloSkill}`);
     const phaseRoll = seed % 100;
 
-    // Human consistency varies by move: some moves are accurate (recaptures/obvious), others drift by tier band
+    // Human consistency varies by move (Claude 7 +200-300 Elo calibrated accuracy bands)
     let targetLoss;
     if (eloSkill === "Expert") {
-      targetLoss = phaseRoll < 55 ? 0 : Math.min(maxLoss, 8 + (seed % 21));
+      targetLoss = phaseRoll < 72 ? 0 : Math.min(maxLoss, 4 + (seed % 11));
     } else if (eloSkill === "Advanced") {
-      targetLoss = phaseRoll < 35 ? Math.min(18, seed % 19) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
+      targetLoss = phaseRoll < 52 ? Math.min(10, seed % 11) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
     } else if (eloSkill === "Intermediate") {
-      targetLoss = phaseRoll < 22 ? Math.min(28, seed % 29) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
+      targetLoss = phaseRoll < 38 ? Math.min(18, seed % 19) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
     } else if (eloSkill === "Casual") {
-      targetLoss = phaseRoll < 14 ? Math.min(45, seed % 46) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
+      targetLoss = phaseRoll < 28 ? Math.min(28, seed % 29) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
     } else {
-      // Beginner (~600): occasionally finds a solid developing move, frequently lands in 150..420cp inaccuracy/mistake range
-      targetLoss = phaseRoll < 10 ? Math.min(80, seed % 81) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
+      // Beginner (~850): develops cleanly more often, avoids instant mate blunders, errors mostly 85..240cp
+      targetLoss = phaseRoll < 22 ? Math.min(45, seed % 46) : (minLoss + (seed % Math.max(1, maxLoss - minLoss + 1)));
     }
 
     let chosen = fullStrengthBest;
@@ -994,9 +993,14 @@
   // ============================================================================
   const OpeningBook = {
     enabled: true,
-    repertoireName: "Claude 6 Grandmaster Repertoire",
+    repertoireName: "Claude 7 Grandmaster Repertoire",
     lines: [
-      { name: "Caro-Kann: Alien Gambit (Nxf7 sacrifice)", styles: "Alien,Tal,Morphy,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "g1f3", "e7e6", "f1d3"] },
+      { name: "Caro-Kann: Alien Gambit, 7.Bc4+ Mainline", styles: "Alien,Tal,Morphy,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "f1c4", "e7e6", "g1f3", "f8d6", "d1e2", "h8e8", "f3e5"] },
+      { name: "Caro-Kann: Alien Gambit, 7...Kg6 8.Qd3+", styles: "Alien,Tal,Morphy,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "f1c4", "f7g6", "d1d3", "c8f5", "d3g3", "g6h7", "g1f3"] },
+      { name: "Caro-Kann: Alien Gambit, 7...Ke8", styles: "Alien,Tal,Morphy,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "f1c4", "f7e8", "g1f3", "c8f5", "f3e5"] },
+      { name: "Caro-Kann: Alien Gambit, 7...Nd5", styles: "Alien,Tal,Morphy,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "f1c4", "f6d5", "g1f3", "e7e6", "f3e5"] },
+      { name: "Caro-Kann: Alien Gambit Declined (5...Bf5)", styles: "Alien,Tal,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "c8f5", "f1c4", "e7e6", "d1e2", "h7h6", "g5f3"] },
+      { name: "Caro-Kann: Alien Gambit Declined (5...e6)", styles: "Alien,Tal,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "e7e6", "f1c4", "f8e7", "g1f3"] },
       { name: "Caro-Kann: Martian Gambit (Ne6 trap)", styles: "Alien,Tal,Aggressive,Normal", gambit: true, moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5e6", "c8e6", "g1f3"] },
       { name: "Italian: Evans Gambit Accepted", styles: "Morphy,Tal,Aggressive,Alien,Normal", gambit: true, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "b2b4", "c5b4", "c2c3", "b4a5", "d2d4", "e5d4", "e1g1"] },
       { name: "Italian: Two Knights, Fried Liver Attack", styles: "Tal,Morphy,Aggressive,Alien,Normal", gambit: true, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5", "d7d5", "e4d5", "f6d5", "g5f7", "e8f7", "d1f3"] },
@@ -1184,9 +1188,14 @@
   // Exact actual-move ECO opening prefixes (strictly ordered; defining ply must have been played)
   const ACTUAL_OPENING_TABLE = [
     // Caro-Kann family (never mislabel pre-Ng5 positions as Alien Gambit)
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "f1c4", "f7g6"], name: "Caro-Kann: Alien Gambit, 7...Kg6" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "f1c4", "e7e6"], name: "Caro-Kann: Alien Gambit, 7.Bc4+ e6" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7", "f1c4"], name: "Caro-Kann: Alien Gambit, 7.Bc4+" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7", "e8f7"], name: "Caro-Kann: Alien Gambit (6...Kxf7)" },
     { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5f7"], name: "Caro-Kann: Alien Gambit (Nxf7)" },
     { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "h7h6", "g5e6"], name: "Caro-Kann: Martian Gambit (Ne6)" },
-    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "e7e6"], name: "Caro-Kann: Alien Gambit Declined" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "c8f5"], name: "Caro-Kann: Alien Gambit Declined (5...Bf5)" },
+    { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5", "e7e6"], name: "Caro-Kann: Alien Gambit Declined (5...e6)" },
     { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4g5"], name: "Caro-Kann: Alien Gambit" },
     { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6", "e4f6"], name: "Caro-Kann: Tartakower Variation" },
     { moves: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "g8f6"], name: "Caro-Kann: Nimzowitsch-Larsen Line" },
@@ -1643,7 +1652,7 @@
     sourceDisplayLabel(mode) {
       if (mode === "Stockfish") return "STOCKFISH";
       if (mode === "Lichess") return "LICHESS";
-      if (mode === "Local") return "LOCAL C6";
+      if (mode === "Local") return "LOCAL C7";
       return "AUTO (SF/LI)";
     },
 
@@ -1712,19 +1721,28 @@
       if (mvVal < 3) return false;
       const takenPiece = this.pieceAtFen(fenBefore, toSq);
       const capVal = takenPiece ? (PIECE_VAL_REVIEW[takenPiece] || 0) : 0;
-      if (capVal >= mvVal) return false;
-      if (replyUci && replyUci.slice(2, 4).toLowerCase() === toSq && (mvVal - capVal) >= 2) {
+      // Never flag equal/winning captures or ordinary pawn captures as sacrifices
+      if (capVal >= mvVal - 1) return false;
+      if ((mvVal - capVal) < 2) return false;
+
+      const stateAfter = fenToBoardState(fenAfter);
+      if (!stateAfter) return false;
+      const moverColor = opposite(stateAfter.turn);
+      const coords = squareCoordinates(toSq);
+      if (!coords) return false;
+
+      // Reject simple safe captures/moves onto undefended squares where opponent never attacks toSq
+      const oppAttacksTo = isSquareAttacked(stateAfter.board, coords.file, coords.rank, stateAfter.turn);
+      if (!oppAttacksTo) return false;
+
+      // Verify genuine material sacrifice risk: either opponent's top reply recaptures on toSq losing >=2 points,
+      // OR the sacrificed piece is genuinely left en prise (not adequately defended / attacked by lesser value)
+      const myDefendsTo = isSquareAttacked(stateAfter.board, coords.file, coords.rank, moverColor);
+      if (replyUci && replyUci.slice(2, 4).toLowerCase() === toSq) {
         return true;
       }
-      const stateAfter = fenToBoardState(fenAfter);
-      if (stateAfter) {
-        const moverColor = opposite(stateAfter.turn);
-        const coords = squareCoordinates(toSq);
-        if (coords && isSquareAttacked(stateAfter.board, coords.file, coords.rank, stateAfter.turn)) {
-          if (!isSquareAttacked(stateAfter.board, coords.file, coords.rank, moverColor) && (mvVal - capVal) >= 2) {
-            return true;
-          }
-        }
+      if (!myDefendsTo) {
+        return true;
       }
       return false;
     },
@@ -1781,7 +1799,7 @@
           move: String(line.uci || "").toLowerCase(),
           depth: res.depth || line.depth || 0,
           pv: line.pv,
-          source: "Claude 6.0 Local",
+          source: "Claude 7.0 Local",
         };
         if (Math.abs(line.score) > 29700) {
           const n = Math.max(1, Math.ceil((30000 - Math.abs(line.score)) / 2));
@@ -1866,7 +1884,7 @@
           d0: beforeRes && beforeRes.primary,
           d1: afterRes ? afterRes.primary : null,
           secondWhiteCp: beforeRes ? beforeRes.secondWhiteCp : null,
-          backendLabel: "Claude 6.0 Local",
+          backendLabel: "Claude 7.0 Local",
         });
 
         if (rec) {
@@ -1907,7 +1925,7 @@
         evalBefore: 0,
         bestUci: d0 && d0.move ? String(d0.move).toLowerCase() : null,
         pv: d0 && d0.pv ? d0.pv : null,
-        source: (d0 && d0.source) || backendLabel || "Claude 6.0 Local",
+        source: (d0 && d0.source) || backendLabel || "Claude 7.0 Local",
       };
 
       if (legalBefore <= 1) {
@@ -1949,8 +1967,12 @@
 
       const C1 = getClaude1();
       const isBookAfter = ply <= 8 && drop <= 1.2 && C1 && !C1.isRunning() && !!C1.openingName(fenAfter);
+      const isStockfishVerified = /stockfish|lichess|chess-api/i.test(String(rec.source || "")) && !/claude|local/i.test(String(rec.source || ""));
+      const moverCpBefore = mover === 1 ? s0 : -s0;
 
-      if (drop < 2.2 && before < 85 && after >= 42 && this.isTacticalSacrifice(rec.uci, fenBefore, fenAfter, d1.move)) {
+      if (isStockfishVerified && !isBookAfter && legalBefore > 2 && moverCpBefore < 650 &&
+          drop < 1.0 && before < 80 && after >= 45 &&
+          this.isTacticalSacrifice(rec.uci, fenBefore, fenAfter, d1.move)) {
         rec.cls = "brilliant";
       } else if (isBest) {
         rec.cls = "best";
@@ -2038,7 +2060,7 @@
           score: claudeScoreToHub(line.score, selectedSide),
           depth: line.depth,
           line: line.pv || [line.uci],
-          provider: "Claude 6 Gemini Edition",
+          provider: "Claude 7.0",
         });
       }
     }
@@ -2088,7 +2110,7 @@
         eloSkill: c.eloSkill || null,
         fairPlayAdjusted: !!c.fairPlayAdjusted,
         safetyWarning: c.safetyWarning || null,
-        provider: c.provider || "Claude 6 Gemini Edition",
+        provider: c.provider || "Claude 7.0",
       };
     });
   }
@@ -2149,7 +2171,14 @@
 
       if (typeof opts.timeLimitOverride === "number") {
         hardLimit = Math.min(hardLimit, opts.timeLimitOverride);
-        softLimit = Math.min(softLimit, hardLimit * 0.42);
+        softLimit = Math.min(softLimit, hardLimit * 0.62);
+        if (hardLimit <= 0.08) {
+          effMinDepth = Math.min(effMinDepth, 3);
+          effEasyMinDepth = Math.min(effEasyMinDepth, 4);
+        } else if (hardLimit <= 0.18) {
+          effMinDepth = Math.min(effMinDepth, 5);
+          effEasyMinDepth = Math.min(effEasyMinDepth, 5);
+        }
       } else if (!myClock || myClock <= 0) {
         hardLimit = Math.min(hardLimit, 12.0);
         softLimit = Math.min(softLimit, 5.2);
@@ -2193,12 +2222,16 @@
         }
       }
 
+      if (modeName === "Instant" && isFullElo && !opts.requireMultiPV && fairPlayMode === "Off") {
+        multiPvBudget = 0;
+      }
       if (!isFullElo) {
         effMinDepth = Math.min(effMinDepth, effMaxDepth);
-        const capBudget = Math.max(0.03, hardLimit * 0.48);
-        multiPvBudget = multiPvBudget != null ? Math.min(capBudget, Math.max(multiPvBudget, 0.08)) : Math.min(0.18, capBudget);
+        const capBudget = Math.max(0.02, hardLimit * 0.35);
+        multiPvBudget = multiPvBudget != null ? Math.min(capBudget, Math.max(multiPvBudget, 0.04)) : Math.min(0.14, capBudget);
       }
 
+      const useFastBulletQchecks = hardLimit > 0.22;
       const res = C1.search({
         fen,
         timeLimit: hardLimit,
@@ -2208,8 +2241,8 @@
         easyMinDepth: effEasyMinDepth,
         easyMargin: mode.easyMargin,
         easyReduce: mode.easyReduce,
-        qchecks: isFullElo ? mode.qchecks : (eloProfile.qchecks !== false && mode.qchecks),
-        singular: isFullElo ? mode.singular : (eloProfile.singular !== false && mode.singular),
+        qchecks: useFastBulletQchecks && (isFullElo ? mode.qchecks : (eloProfile.qchecks !== false && mode.qchecks)),
+        singular: useFastBulletQchecks && (isFullElo ? mode.singular : (eloProfile.singular !== false && mode.singular)),
         multiPV: lineCount,
         multiPvBudget,
         style,
@@ -2226,7 +2259,7 @@
               nodes: snap.nodes,
               elapsed: snap.elapsed,
               thinking: true,
-              provider: "Claude 6.0",
+              provider: "Claude 7.0",
             });
           }
         } : null,
@@ -2261,7 +2294,7 @@
               score: ev,
               depth: 1,
               line: [u],
-              provider: "Claude 6 Gemini Edition",
+              provider: "Claude 7.0",
             });
             haveUcis.add(u);
           }
@@ -2290,8 +2323,8 @@
         elapsed: res ? res.elapsed : 0,
         nps: res ? res.nps : 0,
         timedOut: !!(res && res.timedOut),
-        provider: "Claude 6 Gemini Edition",
-        engine: "Claude 6 Gemini Edition",
+        provider: "Claude 7.0",
+        engine: "Claude 7.0",
         style,
         book: !!(res && res.book),
         opening,
@@ -2408,10 +2441,10 @@
     if (!C1) return null;
     const oppRes = C1.search({
       fen: fenOpponentTurn,
-      timeLimit: opts.oppTimeLimit || 0.18,
-      softLimit: opts.oppSoftLimit || 0.10,
-      minDepth: 3,
-      multiPV: 3,
+      timeLimit: opts.oppTimeLimit || 0.22,
+      softLimit: opts.oppSoftLimit || 0.11,
+      minDepth: 4,
+      multiPV: 4,
       multiPvBudget: 0.05,
       style: "Normal",
       useBook: false,
@@ -2426,15 +2459,15 @@
     const replies = [];
     let totalWeight = 0;
     for (const line of oppRes.lines) {
-      if (line.score >= bestScore - 150) {
-        const w = Math.exp((line.score - bestScore) / 70);
-        replies.push({ uci: line.uci, weight: w });
+      if (line.score >= bestScore - 165) {
+        const w = Math.exp((line.score - bestScore) / 65);
+        replies.push({ uci: line.uci, weight: w, score: line.score });
         totalWeight += w;
       }
     }
     if (totalWeight <= 0) return null;
     for (const r of replies) r.weight /= totalWeight;
-    const maxReplies = Math.min(opts.maxReplies || 2, replies.length);
+    const maxReplies = Math.min(opts.maxReplies || 3, replies.length);
     return { replies: replies.slice(0, maxReplies) };
   }
 
@@ -2446,31 +2479,49 @@
     const reqMulti = !!opts.requireMultiPV;
     const res = C1.search({
       fen: fenC,
-      timeLimit: opts.replyTimeLimit || 0.16,
-      softLimit: opts.replySoftLimit || 0.09,
-      minDepth: 3,
+      timeLimit: opts.replyTimeLimit || 0.18,
+      softLimit: opts.replySoftLimit || 0.10,
+      minDepth: 4,
       multiPV: TOP_MOVE_COUNT,
-      multiPvBudget: reqMulti ? 0.06 : 0.025,
+      multiPvBudget: reqMulti ? 0.05 : 0.025,
       style: opts.style || "Normal",
       useBook: false,
       easyMinDepth: 0,
-      qchecks: true,
+      qchecks: false,
       singular: false,
       cancel: opts.cancel || null,
     });
     if (res && res.lines && res.lines.length > 0) {
       const stC = fenToBoardState(fenC);
+      const top = res.lines[0].score;
+      const second = res.lines[1] ? res.lines[1].score : -INF_FALLBACK;
+      const goodScores = {};
+      for (const l of res.lines) {
+        goodScores[String(l.uci || "").toLowerCase()] = l.score;
+      }
       if (stC) {
         const cands = claudeLinesToCandidates(stC.board, selectedSide, res.lines, stC);
+        const bookHit = (stC.fullmove <= 9)
+          ? OpeningBook.findCandidates(stC.board, selectedSide, { style: opts.style || "Normal", allowGambitsAnyStyle: true, meta: stC })
+          : null;
         plans[fenC] = {
+          oppReplyUci: reply.uci,
+          oppWeight: reply.weight,
+          legalCount: generateLegalMoves(stC.board, selectedSide, stC).length,
           candidates: formatCandidatesForTransport(cands, stC.board, selectedSide, stC),
+          topScore: top,
+          secondScore: second,
+          bestUci: String(res.lines[0].uci || "").toLowerCase(),
+          goodScores,
+          bookUci: (bookHit && bookHit.candidates && bookHit.candidates[0])
+            ? moveToCoordinates(bookHit.candidates[0].move)
+            : null,
           depth: res.depth,
           style: opts.style || "Normal",
           opening: res.opening || null,
           gambit: res.gambit || null,
         };
       }
-      const top = res.lines[0].score;
       for (const l of res.lines) {
         if (l.score >= top - 30) {
           cover[l.uci] = (cover[l.uci] || 0) + reply.weight;
@@ -2481,7 +2532,9 @@
     return 0;
   }
 
-  function finalizePonder(fenOpponentTurn, selectedSide, plans, cover, covered) {
+  const INF_FALLBACK = 32000;
+
+  function finalizePonder(fenOpponentTurn, selectedSide, plans, cover, covered, opts = {}) {
     const stateP1 = fenToBoardState(fenOpponentTurn);
     let bestUci = null;
     let bestVal = 0;
@@ -2499,12 +2552,114 @@
       const fr = parseInt(norm[1], 10);
       const piece = stateP1.board[fr] && stateP1.board[fr][ff];
       if (piece && piece.color === selectedSide) {
-        premove = {
-          uci: norm,
-          fromSq: norm.slice(0, 2),
-          toSq: norm.slice(2, 4),
-          confidence: Math.round(bestVal * 100),
-        };
+        // Safety & classification gate across all stepped opponent replies
+        const C1 = getClaude1();
+        const oppColor = opposite(selectedSide);
+        const normLow = norm.toLowerCase();
+        const toSq = normLow.slice(2, 4);
+        let maxLoss = 0;
+        let minTopScore = Infinity;
+        let anyUnsafe = false;
+        let isForcedMate = true;
+        let hasAnyPlan = false;
+        let recaptureWeight = 0;
+        let singleBestWeight = 0;
+        let bookMatchWeight = 0;
+
+        for (const [fenC, plan] of Object.entries(plans || {})) {
+          hasAnyPlan = true;
+          const w = Number(plan.oppWeight) || 0;
+          const topSc = Number(plan.topScore) || 0;
+          if (topSc < minTopScore) minTopScore = topSc;
+          if (topSc < 29000) isForcedMate = false;
+
+          let candScore = plan.goodScores && typeof plan.goodScores[normLow] === "number"
+            ? plan.goodScores[normLow]
+            : null;
+          if (candScore === null && C1 && !C1.isRunning()) {
+            const stC = fenToBoardState(fenC);
+            const mvObj = stC ? findLegalMoveByUci(stC.board, selectedSide, normLow, stC) : null;
+            if (!mvObj) {
+              // Not even legal after this significant reply -> unsafe unless tiny branch
+              if (w >= 0.12) anyUnsafe = true;
+              continue;
+            }
+            const chkRes = C1.search({
+              fen: fenC,
+              onlyMoves: [normLow],
+              timeLimit: 0.08,
+              softLimit: 0.04,
+              minDepth: 3,
+              maxDepth: 10,
+              multiPV: 1,
+              useBook: false,
+              qchecks: true,
+              singular: false,
+            });
+            candScore = (chkRes && chkRes.lines && chkRes.lines[0]) ? chkRes.lines[0].score : topSc - 250;
+          }
+
+          if (candScore !== null) {
+            const loss = topSc - candScore;
+            if (loss > maxLoss && w >= 0.08) maxLoss = loss;
+            // Reject any premove that drops mate or hangs >=120cp on a plausible reply
+            if ((topSc >= 29000 && candScore < 29000 && w >= 0.08) || (loss > 110 && w >= 0.08)) {
+              anyUnsafe = true;
+            }
+            if (candScore <= -29000 && topSc > -29000 && w >= 0.06) {
+              anyUnsafe = true;
+            }
+          }
+
+          const oppTo = plan.oppReplyUci ? plan.oppReplyUci.slice(2, 4).toLowerCase() : "";
+          const oppSt = stateP1.board;
+          const oppC = oppTo ? squareCoordinates(oppTo) : null;
+          const oppCapturesOurs = !!(oppC && oppSt[oppC.rank] && oppSt[oppC.rank][oppC.file] && oppSt[oppC.rank][oppC.file].color === selectedSide);
+          if (oppTo === toSq && oppCapturesOurs && candScore !== null && (topSc - candScore) <= 35) {
+            recaptureWeight += w;
+          }
+          if (plan.legalCount <= 2 || (topSc - (Number(plan.secondScore) || -INF_FALLBACK)) >= 175) {
+            singleBestWeight += w;
+          }
+          if (plan.bookUci && plan.bookUci.toLowerCase() === normLow) {
+            bookMatchWeight += w;
+          }
+        }
+
+        if (!hasAnyPlan) isForcedMate = false;
+
+        if (!anyUnsafe && maxLoss <= 45) {
+          let category = null;
+          let reason = null;
+          const recShare = covered > 0 ? recaptureWeight / covered : 0;
+          const forcedShare = covered > 0 ? singleBestWeight / covered : 0;
+          const bookShare = covered > 0 ? bookMatchWeight / covered : 0;
+
+          if (isForcedMate && bestVal >= 0.72 && minTopScore >= 29000) {
+            category = "FORCED_MATE";
+            reason = "Forced checkmate sequence across all opponent defenses";
+          } else if (recShare >= 0.65 && bestVal >= 0.72 && maxLoss <= 25) {
+            category = "RECAPTURE";
+            reason = `Clear recapture on ${toSq} after expected exchange`;
+          } else if (forcedShare >= 0.78 && bestVal >= 0.76 && maxLoss <= 30) {
+            category = "FORCED_RESPONSE";
+            reason = "Only sound response across opponent's main continuations";
+          } else if (bookShare >= 0.78 && bestVal >= 0.78 && maxLoss <= 25 && covered >= 0.72) {
+            category = "OPENING_BOOK";
+            reason = "Verified established opening sequence";
+          }
+
+          if (category) {
+            premove = {
+              uci: norm,
+              fromSq: norm.slice(0, 2),
+              toSq: norm.slice(2, 4),
+              confidence: Math.round(bestVal * 100),
+              category,
+              reason,
+            };
+          }
+        }
       }
     }
 
@@ -2524,7 +2679,7 @@
       covered += stepPonderReply(fenOpponentTurn, prep.replies[i], selectedSide, plans, cover, opts);
     }
 
-    return finalizePonder(fenOpponentTurn, selectedSide, plans, cover, covered);
+    return finalizePonder(fenOpponentTurn, selectedSide, plans, cover, covered, opts);
   }
 
   const ClaudeCore = {

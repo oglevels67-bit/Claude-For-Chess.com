@@ -9,8 +9,8 @@
   "use strict";
 
   const Claude1 = {};
-  Claude1.NAME = "Claude 6 Gemini Edition";
-  Claude1.VERSION = "6.0";
+  Claude1.NAME = "Claude 7";
+  Claude1.VERSION = "7.0";
   Claude1.STYLES = [
     "Normal", "Aggressive", "Defensive", "Passive",
     "Tal", "Petrosian", "Fischer", "Kasparov",
@@ -1581,75 +1581,116 @@
       return null;
     }
 
-    // Development
+    // Trapped edge bishops (a7/h7 blocked by b6/g6, a2/h2 blocked by b3/g3)
+    if (board[82] === 3 && board[73] === 9 && board[84] === 9) { dmg -= 85; deg -= 75; }
+    if (board[89] === 3 && board[78] === 9 && board[87] === 9) { dmg -= 85; deg -= 75; }
+    if (board[32] === 11 && board[43] === 1 && board[34] === 1) { dmg += 85; deg += 75; }
+    if (board[39] === 11 && board[48] === 1 && board[37] === 1) { dmg += 85; deg += 75; }
+
+    // Central space control (O(1))
+    if (board[54] === 1 || board[64] === 1) dmg += 10;
+    if (board[55] === 1 || board[65] === 1) dmg += 10;
+    if (board[74] === 9 || board[64] === 9) dmg -= 10;
+    if (board[75] === 9 || board[65] === 9) dmg -= 10;
+
+    // Development & early queen discipline
     const devW = (board[23] === 2 ? 1 : 0) + (board[28] === 2 ? 1 : 0) + (board[24] === 3 ? 1 : 0) + (board[27] === 3 ? 1 : 0);
     const devB = (board[93] === 10 ? 1 : 0) + (board[98] === 10 ? 1 : 0) + (board[94] === 11 ? 1 : 0) + (board[97] === 11 ? 1 : 0);
-    dmg -= (devW - devB) * 9 * style.dev;
-    if (qsq1 !== 25 && qsq1 !== 0 && devW >= 2) dmg -= 14;
-    if (qsq2 !== 95 && qsq2 !== 0 && devB >= 2) dmg += 14;
-    if (qsq2 !== 0 && (kingSq1 === 25 || kingSq1 === 26)) dmg -= 14;
-    if (qsq1 !== 0 && (kingSq2 === 95 || kingSq2 === 96)) dmg += 14;
+    dmg -= (devW - devB) * 10 * style.dev;
+    if (qsq1 !== 25 && qsq1 !== 0 && devW >= 2) dmg -= 16;
+    if (qsq2 !== 95 && qsq2 !== 0 && devB >= 2) dmg += 16;
+    if (qsq2 !== 0 && (kingSq1 === 25 || kingSq1 === 26) && (castle & 3) === 0) dmg -= 18;
+    if (qsq1 !== 0 && (kingSq2 === 95 || kingSq2 === 96) && (castle & 12) === 0) dmg += 18;
 
-    // Mop-up
+    // Exposed enemy king in middlegame (Alien Gambit / Fried Liver / King Hunt bonus)
+    if (phase >= 10) {
+      const bkR = PRE_R[kingSq2], bkF = PRE_F[kingSq2];
+      if (bkR <= 6 && bkR >= 4 && bkF >= 3 && bkF <= 6 && (castle & 12) === 0) {
+        let compW = 36 + (6 - bkR) * 14;
+        if (board[54] === 3 || board[43] === 3 || board[63] === 3) compW += 16; // c4/b3/b5 bishop eye on f7/e6
+        if (qsq1 !== 0) compW += 12;
+        dmg += compW * (rootSide === 1 ? style.atkFor : style.atkAgainst);
+      }
+      const wkR = PRE_R[kingSq1], wkF = PRE_F[kingSq1];
+      if (wkR >= 1 && wkR <= 3 && wkF >= 3 && wkF <= 6 && (castle & 3) === 0) {
+        let compB = 36 + (wkR - 1) * 14;
+        if (board[64] === 11 || board[73] === 11 || board[53] === 11) compB += 16;
+        if (qsq2 !== 0) compB += 12;
+        dmg -= compB * (rootSide === 2 ? style.atkFor : style.atkAgainst);
+      }
+    }
+
+    // Mop-up & edge driving when materially winning
     if (pawnsB === 0 && bHeavy === 0 && bMinor === 0 && (wHeavy * 5 + wMinor * 3) >= 5) {
-      const bonus = 12 * centerDist(kingSq2) + 6 * (7 - kdist(kingSq1, kingSq2));
+      const bonus = 14 * centerDist(kingSq2) + 7 * (7 - kdist(kingSq1, kingSq2));
       dmg += bonus; deg += bonus;
     } else if (pawnsW === 0 && wHeavy === 0 && wMinor === 0 && (bHeavy * 5 + bMinor * 3) >= 5) {
-      const bonus = 12 * centerDist(kingSq1) + 6 * (7 - kdist(kingSq1, kingSq2));
+      const bonus = 14 * centerDist(kingSq1) + 7 * (7 - kdist(kingSq1, kingSq2));
       dmg -= bonus; deg -= bonus;
     }
 
     let scale = 1;
     if (wBishops === 1 && bBishops === 1 && wMinor === 1 && bMinor === 1 && wHeavy === 0 && bHeavy === 0 && wBishopCol !== bBishopCol) {
-      scale = 0.55;
+      scale = 0.52;
     }
-    if (wBishops >= 2) { dmg += 28; deg += 48; }
-    if (bBishops >= 2) { dmg -= 28; deg -= 48; }
+    const centerPawns = pawnCntW[5] + pawnCntW[6] + pawnCntB[5] + pawnCntB[6];
+    const bpBonus = Math.max(0, 6 - centerPawns) * 3;
+    if (wBishops >= 2) { dmg += 30 + bpBonus; deg += 52 + bpBonus; }
+    if (bBishops >= 2) { dmg -= 30 + bpBonus; deg -= 52 + bpBonus; }
 
-    // King attack zone danger
+    // King attack zone danger + pawn shield breach against castled king
     const factorOnBlack = rootSide === 1 ? style.atkFor : style.atkAgainst;
     const factorOnWhite = rootSide === 2 ? style.atkFor : style.atkAgainst;
-    if (atkCntW >= 2) {
-      let danger = Math.floor((atkUnitsW * (atkUnitsW + 2 * atkCntW)) / 3) * attackBoost;
-      if (danger > 540) danger = 540;
-      dmg += danger * factorOnBlack;
-    }
-    if (atkCntB >= 2) {
-      let danger = Math.floor((atkUnitsB * (atkUnitsB + 2 * atkCntB)) / 3) * attackBoost;
-      if (danger > 540) danger = 540;
-      dmg -= danger * factorOnWhite;
-    }
 
-    // Pawn shield
     let ks = kingSq1, kr = PRE_R[ks];
+    let missingW = 0;
     if (kr <= 2) {
       let sh = 0;
+      const hasOppQ = qsq2 !== 0 && phase >= 10;
       for (let d = -1; d <= 1; d++) {
         const s1 = ks + 10 + d, s2 = ks + 20 + d;
         if (board[s1] !== 16) {
           if (board[s1] === 1) sh += 12;
           else if (board[s2] === 1) sh += 6;
-          else sh -= 14;
+          else { sh -= hasOppQ ? 24 : 14; missingW++; }
           const fi = PRE_F[s1];
-          if (pawnCntW[fi + 2] === 0 && pawnCntB[fi + 2] === 0) sh -= 12;
+          if (pawnCntW[fi + 2] === 0 && pawnCntB[fi + 2] === 0) sh -= hasOppQ ? 18 : 13;
+          if (pawnCntB[fi + 2] > 0 && maxB[fi + 2] <= 3) sh -= (4 - maxB[fi + 2]) * 6;
         }
       }
       dmg += sh * (rootSide === 1 ? style.shield : 1.0);
     }
+
     ks = kingSq2; kr = PRE_R[ks];
+    let missingB = 0;
     if (kr >= 5) {
       let sh = 0;
+      const hasOppQ = qsq1 !== 0 && phase >= 10;
       for (let d = -1; d <= 1; d++) {
         const s1 = ks - 10 + d, s2 = ks - 20 + d;
         if (board[s1] !== 16) {
           if (board[s1] === 9) sh += 12;
           else if (board[s2] === 9) sh += 6;
-          else sh -= 14;
+          else { sh -= hasOppQ ? 24 : 14; missingB++; }
           const fi = PRE_F[s1];
-          if (pawnCntW[fi + 2] === 0 && pawnCntB[fi + 2] === 0) sh -= 12;
+          if (pawnCntW[fi + 2] === 0 && pawnCntB[fi + 2] === 0) sh -= hasOppQ ? 18 : 13;
+          if (pawnCntW[fi + 2] > 0 && minW[fi + 2] >= 4) sh -= (minW[fi + 2] - 3) * 6;
         }
       }
       dmg -= sh * (rootSide === 2 ? style.shield : 1.0);
+    }
+
+    if (atkCntW >= 2) {
+      let danger = Math.floor((atkUnitsW * (atkUnitsW + 2 * atkCntW)) / 3) * attackBoost;
+      if (qsq1 !== 0 && missingB > 0) danger += missingB * (atkUnitsW * 16 + 52);
+      if (danger > 600) danger = 600;
+      dmg += danger * factorOnBlack;
+    }
+    if (atkCntB >= 2) {
+      let danger = Math.floor((atkUnitsB * (atkUnitsB + 2 * atkCntB)) / 3) * attackBoost;
+      if (qsq2 !== 0 && missingW > 0) danger += missingW * (atkUnitsB * 16 + 52);
+      if (danger > 600) danger = 600;
+      dmg -= danger * factorOnWhite;
     }
 
     return [dmg, deg, scale];
@@ -1718,6 +1759,8 @@
 
   const MV = Array.from({ length: MAXPLY + 32 }, () => new Int32Array(256));
   const MSC = Array.from({ length: MAXPLY + 4 }, () => new Int32Array(256));
+  const QUIETS = Array.from({ length: MAXPLY + 4 }, () => new Int32Array(256));
+  const PSEUDO_ROOT = new Int32Array(256);
   const PV = Array.from({ length: MAXPLY + 4 }, () => new Int32Array(MAXPLY + 4));
   const PVLEN = new Int32Array(MAXPLY + 4);
   const KILLER1 = new Int32Array(MAXPLY + 4);
@@ -1729,12 +1772,12 @@
   const SEVAL = new Int32Array(MAXPLY + 5).fill(-INF);
 
   const T = {
-    LMR_DIV: 2.25, LMR_BASE: 0.65, RFP: 85, RFP_DEPTH: 7,
-    FUT_BASE: 100, FUT_STEP: 90, FUT_DEPTH: 4, LMP_BASE: 3, LMP_DEPTH: 4,
-    NMP_BASE: 3, NMP_DIV: 4, NMP_MIN: 3, ASP: 12, SEE_PRUNE: 80, DELTA: 200,
+    LMR_DIV: 1.98, LMR_BASE: 0.72, RFP: 78, RFP_DEPTH: 8,
+    FUT_BASE: 88, FUT_STEP: 78, FUT_DEPTH: 4, LMP_BASE: 3, LMP_DEPTH: 4,
+    NMP_BASE: 3, NMP_DIV: 3, NMP_MIN: 2, ASP: 18, SEE_PRUNE: 80, DELTA: 200,
   };
   const FEAT = {
-    qchecks: false, razor: true, improving: true, singular: false,
+    qchecks: false, razor: true, improving: true, singular: true,
     lmrhist: true, notimprovingLMR: true, sacsafe: true, matethreat: true, queenthreat: true,
   };
   Claude1.FEAT = FEAT;
@@ -2016,7 +2059,9 @@
     }
     if (incheck && legal === 0) return -(MATE - ply);
 
-    if (FEAT.qchecks && qd === 0 && !incheck && best < beta && stand + 250 >= alpha && ply < MAXPLY - 4) {
+    if (FEAT.qchecks && qd === 0 && !incheck && best < beta && stand + 280 >= alpha && ply < MAXPLY - 4) {
+      const ek = side === 1 ? kingSq2 : kingSq1;
+      const ekRow = RAYDIR[ek];
       const n2 = generate(list, false);
       for (let i = 1; i <= n2; i++) {
         const m = list[i];
@@ -2025,19 +2070,29 @@
         const promo = (m >> 14) & 7;
         const flag = m >>> 17;
         if (board[to] === 0 && promo === 0 && flag !== 2) {
-          if (makeMove(m, false)) {
+          const pt = PTYPE[board[qfrom]];
+          let mayCheck = ekRow[to] !== 0 || ekRow[qfrom] !== 0;
+          if (!mayCheck) {
+            if (pt === 2) {
+              const d = ek - to;
+              mayCheck = d === 21 || d === 19 || d === 12 || d === 8 || d === -8 || d === -12 || d === -19 || d === -21;
+            } else if (pt === 1) {
+              mayCheck = side === 1 ? (to + 9 === ek || to + 11 === ek) : (to - 9 === ek || to - 11 === ek);
+            } else if (flag >= 3) {
+              mayCheck = true;
+            }
+          }
+          if (mayCheck && see(m) >= 0 && makeMove(m, false)) {
             if (givesCheckAfter(qfrom, to, flag, 3 - side)) {
+              const score = -qsearch(-beta, -alpha, ply + 1, true, 1);
               unmakeMove(m);
-              if (see(m) >= 0 && makeMove(m, false)) {
-                const score = -qsearch(-beta, -alpha, ply + 1, true, 1);
-                unmakeMove(m);
-                if (stopFlag) return 0;
-                if (score > best) {
-                  best = score;
-                  if (score > alpha) {
-                    alpha = score;
-                    if (score >= beta) return score;
-                  }
+              if (stopFlag) return 0;
+              if (score > best) {
+                best = score;
+                bestMove = m;
+                if (score > alpha) {
+                  alpha = score;
+                  if (score >= beta) return score;
                 }
               }
             } else {
@@ -2183,7 +2238,9 @@
     let bestMove = 0;
     let legal = 0;
     let quietsTried = 0;
-    const quiets = [];
+    const quiets = QUIETS[ply];
+    const enemyKingSq = side === 1 ? kingSq2 : kingSq1;
+    const prevMoveTo = ply >= 1 ? ((MOVEAT[ply - 1] >> 7) & 127) : 0;
 
     for (let i = 1; i <= n; i++) {
       const m = pickMove(list, scores, n, i);
@@ -2191,33 +2248,30 @@
       const to = (m >> 7) & 127;
       const promo = (m >> 14) & 7;
       const flag = m >>> 17;
-      const isCapture = board[to] !== 0 || flag === 2;
+      const capturedBefore = board[to];
+      const isCapture = capturedBefore !== 0 || flag === 2;
       const isQuiet = !isCapture && promo === 0;
+      const onEnemyKing = FEAT.sacsafe && kdist(to, enemyKingSq) <= 1;
 
-      let pruneCapture = legal > 0 && !isPV && !incheck && depth <= 3 && scores[i] < -900000 && scores[i] + 1000000 < -T.SEE_PRUNE * depth;
-      if (pruneCapture && FEAT.sacsafe) {
-        const eks = side === 1 ? kingSq2 : kingSq1;
-        if (kdist(to, eks) <= 2) pruneCapture = false;
-      }
+      const pruneCapture = legal > 0 && !isPV && !incheck && depth <= 3 && !onEnemyKing &&
+        scores[i] < -900000 && scores[i] + 1000000 < -T.SEE_PRUNE * depth;
 
       if (m !== excl && !pruneCapture && makeMove(m, incheck)) {
         legal++;
         const givesCheck = givesCheckAfter(from, to, flag, 3 - side);
         let newDepth = depth - 1;
         if (singular && m === ttm) newDepth++;
+        else if (isPV && isCapture && depth <= 8 && to === prevMoveTo && capturedBefore !== 0 && PTYPE[capturedBefore] >= 3) {
+          newDepth++;
+        }
 
         let skip = false;
-        let attackingMove = false;
-        if (FEAT.sacsafe && isQuiet) {
-          const eks = side === 2 ? kingSq2 : kingSq1;
-          attackingMove = kdist(to, eks) <= 2;
-        }
-        if (!isPV && !incheck && isQuiet && !givesCheck && !attackingMove && bestScore > -MATE_BOUND) {
+        if (!isPV && !incheck && isQuiet && !givesCheck && bestScore > -MATE_BOUND) {
           if (depth <= T.LMP_DEPTH && legal > T.LMP_BASE + depth * depth + (improving ? Math.floor((depth * depth) / 2) : 0)) {
             skip = true;
           } else if (depth <= T.FUT_DEPTH && staticEval + T.FUT_BASE + T.FUT_STEP * depth <= alpha) {
             skip = true;
-          } else if (depth <= 2 && HISTORY[(3 - side === 1 ? 0 : 16384) + from * 128 + to] < -4500) {
+          } else if (depth <= 2 && HISTORY[(side === 1 ? 0 : 16384) + from * 128 + to] < -4200) {
             skip = true;
           }
         }
@@ -2240,13 +2294,15 @@
               if (m === KILLER1[ply] || m === KILLER2[ply] || m === cm) reduction--;
               if (FEAT.notimprovingLMR && !improving) reduction++;
               if (FEAT.lmrhist) {
-                const hv = HISTORY[(3 - side === 1 ? 0 : 16384) + from * 128 + to];
-                if (hv > 6000) reduction--;
-                else if (hv < -3000) reduction++;
+                const hv = HISTORY[(side === 1 ? 0 : 16384) + from * 128 + to];
+                if (hv > 5000) reduction--;
+                else if (hv < -2800) reduction++;
               }
               if (reduction < 0) reduction = 0;
               if (reduction > newDepth - 1) reduction = newDepth - 1;
               if (reduction < 0) reduction = 0;
+            } else if (depth >= 4 && legal > 4 && isCapture && scores[i] < -900000 && !onEnemyKing && !givesCheck && !isPV) {
+              reduction = 1;
             }
             score = -search(newDepth - reduction, -alpha - 1, -alpha, ply + 1, false, true, givesCheck, 0);
             if (score > alpha && reduction > 0) {
@@ -2281,17 +2337,17 @@
                     KILLER1[ply] = m;
                   }
                   if (cmIdx !== 0) COUNTER[cmIdx] = m;
-                  const hbase = 3 - side === 1 ? 0 : 16384;
-                  const bonus = Math.min(400, depth * depth);
+                  const hbase = side === 1 ? 0 : 16384;
+                  const bonus = Math.min(480, (depth * depth * 5) >> 2);
                   const hi = hbase + from * 128 + to;
-                  let v = HISTORY[hi] + bonus;
-                  if (v > 16000) v = 16000;
+                  let v = HISTORY[hi];
+                  v += bonus - ((v * bonus) >> 14);
                   HISTORY[hi] = v;
                   for (let j = 0; j < quietsTried; j++) {
                     const qm = quiets[j];
                     const qi = hbase + (qm & 127) * 128 + ((qm >> 7) & 127);
-                    let qv = HISTORY[qi] - bonus;
-                    if (qv < -16000) qv = -16000;
+                    let qv = HISTORY[qi];
+                    qv -= bonus + ((qv * bonus) >> 14);
                     HISTORY[qi] = qv;
                   }
                 }
@@ -2399,12 +2455,11 @@
   let rootInCheck = false;
 
   function legalRootMoves() {
-    const pseudo = new Int32Array(256);
-    const n = generate(pseudo, false);
+    const n = generate(PSEUDO_ROOT, false);
     const chk = inCheck();
     const out = [];
     for (let i = 1; i <= n; i++) {
-      const m = pseudo[i];
+      const m = PSEUDO_ROOT[i];
       if (makeMove(m, chk)) {
         unmakeMove(m);
         out.push(m);
@@ -2450,17 +2505,22 @@
   function rootWindow(entries, depth, alpha, beta) {
     let bestEntry = null, bestScore = -INF, bestPV = null;
     let a = alpha;
+    const enemyKingRoot = side === 1 ? kingSq2 : kingSq1;
+    const canSacExt = FEAT.sacsafe && depth >= 5 && depth <= 9 && phase >= 10;
     for (let idx = 0; idx < entries.length; idx++) {
       const e = entries[idx];
       const m = e.move;
+      const toRoot = (m >> 7) & 127;
+      const sacNearKing = canSacExt && board[toRoot] !== 0 && kdist(toRoot, enemyKingRoot) <= 1 && see(m) < 0;
       enterRootMove(m);
+      const dChild = (sacNearKing && inCheck()) ? depth : depth - 1;
       let score;
       if (idx === 0) {
-        score = -search(depth - 1, -beta, -a, 1, true, true, null, 0);
+        score = -search(dChild, -beta, -a, 1, true, true, null, 0);
       } else {
-        score = -search(depth - 1, -a - 1, -a, 1, false, true, null, 0);
+        score = -search(dChild, -a - 1, -a, 1, false, true, null, 0);
         if (score > a && score < beta && !stopFlag) {
-          score = -search(depth - 1, -beta, -a, 1, true, true, null, 0);
+          score = -search(dChild, -beta, -a, 1, true, true, null, 0);
         }
       }
       unmakeMove(m);
@@ -2678,10 +2738,14 @@
           win = rootWindow(ordered, depth, alpha, beta);
           if (!win || !win.entry) break;
           if (win.score <= alpha || win.score >= beta) {
-            const failPos = ordered.indexOf(win.entry);
+            const failEntry = win.entry;
+            let failPos = -1;
+            for (let oi = 0; oi < ordered.length; oi++) {
+              if (ordered[oi] === failEntry) { failPos = oi; break; }
+            }
             if (failPos > 0) {
-              ordered.splice(failPos, 1);
-              ordered.unshift(win.entry);
+              for (let oi = failPos; oi > 0; oi--) ordered[oi] = ordered[oi - 1];
+              ordered[0] = failEntry;
             }
             if (win.score <= alpha) alpha = win.score - delta;
             else beta = win.score + delta;
@@ -2698,10 +2762,14 @@
       if (!win || !win.entry) break;
 
       sortEntries(ordered);
-      const bestPos = ordered.indexOf(win.entry);
+      const bestEntry = win.entry;
+      let bestPos = -1;
+      for (let oi = 0; oi < ordered.length; oi++) {
+        if (ordered[oi] === bestEntry) { bestPos = oi; break; }
+      }
       if (bestPos > 0) {
-        ordered.splice(bestPos, 1);
-        ordered.unshift(win.entry);
+        for (let oi = bestPos; oi > 0; oi--) ordered[oi] = ordered[oi - 1];
+        ordered[0] = bestEntry;
       }
 
       best = { move: win.entry.move, score: win.score, pv: win.pv };
@@ -2730,7 +2798,7 @@
         result.stop = "mate";
         break;
       }
-      if (rootMoves.length === 1 && depth >= 2) {
+      if (rootMoves.length === 1 && !opts.onlyMoves && depth >= 2) {
         result.stop = "forced";
         break;
       }

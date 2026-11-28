@@ -1,6 +1,6 @@
-// Claude 5 (Claude 6 Gemini Edition) — Content Orchestrator
+// Claude 7 — Content Orchestrator
 // Coordinates DOM Adapter, Search Web Worker (+ CSP fallback), Threat Scanner,
-// FairPlay Pacing, Ponder/Premove Execution, Autoplay, Live/Post-Game Review & Cockpit HUD
+// FairPlay Pacing, Ponder/Premove Execution, Autoplay, Stockfish Live Eval/Review & Cockpit HUD
 (function () {
   "use strict";
 
@@ -77,6 +77,8 @@
   // Autoplay scheduling
   let autoplayTimer = null;
   let autoplayKey = "";
+
+  let stockfishBarSerial = 0;
 
   // Live & Post-Game Review state
   let liveReviewState = {
@@ -286,42 +288,12 @@
     });
   }
 
-  async function evaluateFenCloud(fen, sourcePref) {
-    const cacheKey = `${fen}|${sourcePref}`;
-    if (liveReviewState.evalCache.has(cacheKey)) {
-      return liveReviewState.evalCache.get(cacheKey);
-    }
-
-    const tryStockfish = async () => {
-      const r = await sendBgMessage({
-        type: "CLAUDE_API_FETCH",
-        payload: { backend: "stockfish", fen },
-      });
-      if (!r || !r.ok || !r.data) return null;
-      const d = r.data;
-      if (d.move || d.continuation || d.bestmove) {
-        const bestUci = String(d.move || (d.bestmove ? String(d.bestmove).split(" ")[1] : "") || "").toLowerCase();
-        const primary = {
-          move: bestUci,
-          mate: d.mate != null ? Number(d.mate) : undefined,
-          centipawns: d.centipawns != null ? Number(d.centipawns) : (typeof d.evaluation === "number" ? Math.round(d.evaluation * 100) : undefined),
-          eval: typeof d.eval === "number" ? d.eval : undefined,
-          pv: typeof d.continuation === "string" ? d.continuation.split(" ") : (Array.isArray(d.continuationArr) ? d.continuationArr : [bestUci]),
-          source: r.provider || "Stockfish API",
-        };
-        return { d0: primary, secondWhiteCp: null, backendLabel: r.provider || "Stockfish API" };
-      }
-      return null;
-    };
-
-    const tryLichess = async () => {
-      const r = await sendBgMessage({
-        type: "CLAUDE_API_FETCH",
-        payload: { backend: "lichess", fen },
-      });
-      if (!r || !r.ok || !r.data || !Array.isArray(r.data.pvs) || !r.data.pvs[0]) return null;
-      const pv0 = r.data.pvs[0];
-      const pv1 = r.data.pvs[1];
+  function parseCloudPayload(r) {
+    if (!r || !r.ok || !r.data) return null;
+    const d = r.data;
+    if (Array.isArray(d.pvs) && d.pvs[0]) {
+      const pv0 = d.pvs[0];
+      const pv1 = d.pvs[1];
       const toApi = (pv) => {
         const movesArr = String(pv.moves || "").split(/\s+/).filter(Boolean);
         return {
@@ -329,24 +301,72 @@
           mate: pv.mate != null ? Number(pv.mate) : undefined,
           centipawns: pv.cp != null ? Number(pv.cp) : undefined,
           pv: movesArr,
-          source: "Lichess Cloud",
+          source: r.provider || "Lichess Cloud",
         };
       };
       const primary = toApi(pv0);
       const secondWhiteCp = pv1 ? Core.ReviewHelpers.apiDataToWhiteScore(toApi(pv1)) : null;
-      return { d0: primary, secondWhiteCp, backendLabel: "Lichess Cloud" };
+      return { d0: primary, secondWhiteCp, backendLabel: r.provider || "Lichess Cloud" };
+    }
+    if (d.move || d.continuation || d.bestmove) {
+      const bestUci = String(d.move || (d.bestmove ? String(d.bestmove).split(" ")[1] : "") || "").toLowerCase();
+      const primary = {
+        move: bestUci,
+        mate: d.mate != null ? Number(d.mate) : undefined,
+        centipawns: d.centipawns != null ? Number(d.centipawns) : (typeof d.evaluation === "number" ? Math.round(d.evaluation * 100) : undefined),
+        eval: typeof d.eval === "number" ? d.eval : undefined,
+        pv: typeof d.continuation === "string" ? d.continuation.split(" ") : (Array.isArray(d.continuationArr) ? d.continuationArr : [bestUci]),
+        source: r.provider || "Stockfish API",
+      };
+      return { d0: primary, secondWhiteCp: null, backendLabel: r.provider || "Stockfish API" };
+    }
+    return null;
+  }
+
+  async function evaluateFenCloud(fen, sourcePref) {
+    const cacheKey = `${fen}|${sourcePref}`;
+    if (liveReviewState.evalCache.has(cacheKey)) {
+      return liveReviewState.evalCache.get(cacheKey);
+    }
+
+    const tryBackend = async (backend) => {
+      const r = await sendBgMessage({
+        type: "CLAUDE_API_FETCH",
+        payload: { backend, fen },
+      });
+      return parseCloudPayload(r);
     };
 
     let result = null;
-    if (sourcePref === "Stockfish") result = await tryStockfish();
-    else if (sourcePref === "Lichess") result = await tryLichess();
-    else if (sourcePref === "Auto") result = (await tryStockfish()) || (await tryLichess());
+    if (sourcePref === "Stockfish") result = await tryBackend("stockfish");
+    else if (sourcePref === "Lichess") result = await tryBackend("lichess");
+    else result = await tryBackend("auto");
 
     if (result) {
       if (liveReviewState.evalCache.size > 400) liveReviewState.evalCache.clear();
       liveReviewState.evalCache.set(cacheKey, result);
     }
     return result;
+  }
+
+  // Strictly Stockfish / Lichess Cloud ONLY — zero fallback to Claude Local heuristics
+  async function evaluateFenLiveStockfishOnly(fen) {
+    const pref = cfg.reviewSource === "Lichess" ? "Lichess" : (cfg.reviewSource === "Stockfish" ? "Stockfish" : "Auto");
+    return evaluateFenCloud(fen, pref);
+  }
+
+  async function updateLiveStockfishBar(fen) {
+    if (!fen || !cfg.enabled) return;
+    const mySerial = ++stockfishBarSerial;
+    HUD.setStockfishEval({ fen, pending: true, unavailable: false });
+    const res = await evaluateFenLiveStockfishOnly(fen);
+    if (mySerial !== stockfishBarSerial || !lastSnap || lastSnap.fen !== fen) return;
+    if (res && res.d0) {
+      const whiteCp = Core.ReviewHelpers.apiDataToWhiteScore(res.d0);
+      HUD.setStockfishEval({ fen, whiteCp, sourceLabel: res.backendLabel, pending: false, unavailable: false });
+    } else {
+      HUD.setStockfishEval({ fen, whiteCp: null, sourceLabel: "STOCKFISH", pending: false, unavailable: true });
+    }
   }
 
   async function evaluateFenForReview(fen, sourcePref, onlyMoves) {
@@ -363,7 +383,7 @@
     if (!result) {
       if (!onlyMoves && liveReviewState.localRawCache.has(fen)) {
         const raw = liveReviewState.localRawCache.get(fen);
-        result = { d0: raw.primary, secondWhiteCp: raw.secondWhiteCp, backendLabel: "Claude 6.0 Local" };
+        result = { d0: raw.primary, secondWhiteCp: raw.secondWhiteCp, backendLabel: "Claude 7.0 Local" };
       } else {
         const local = await workerClient.request("reviewLocal", { fen, onlyMoves: onlyMoves || null, evalOpts: { fast: true } });
         if (local && local.primary) {
@@ -371,7 +391,7 @@
             if (liveReviewState.localRawCache.size > 400) liveReviewState.localRawCache.clear();
             liveReviewState.localRawCache.set(fen, local);
           }
-          result = { d0: local.primary, secondWhiteCp: local.secondWhiteCp, backendLabel: "Claude 6.0 Local" };
+          result = { d0: local.primary, secondWhiteCp: local.secondWhiteCp, backendLabel: "Claude 7.0 Local" };
         }
       }
     }
@@ -675,7 +695,7 @@
   }
 
   async function runPonder(fenOpponentTurn) {
-    if (!cfg.enabled || !cfg.ponderEnabled) return;
+    if (!cfg.enabled || (!cfg.ponderEnabled && !cfg.premoveEnabled)) return;
     if (ponderState.fenRequested === fenOpponentTurn) return;
     ponderState.fenRequested = fenOpponentTurn;
     const myPonder = ++ponderSerial;
@@ -690,13 +710,13 @@
       if (!lastSnap || lastSnap.fen !== fenOpponentTurn || lastSnap.turn === cfg.selectedSide || lastSnap.over) return;
 
       ponderState.plans = Object.assign({}, ponderState.plans, res.plans || {});
-      const pm = (cfg.premoveEnabled && cfg.ponderEnabled && res.premove)
+      const pm = (cfg.premoveEnabled && res.premove)
         ? Object.assign({}, res.premove, { originFen: fenOpponentTurn })
         : null;
       ponderState.premove = pm;
       ponderState.activePremove = pm;
       if (pm) {
-        addLog("PONDER", `Premove queued: ${pm.uci} (${pm.confidence}% consensus)`);
+        addLog("PONDER", `Premove queued: ${pm.uci} [${pm.category || "VERIFIED"}] (${pm.confidence}%)${pm.reason ? " — " + pm.reason : ""}`);
         renderCurrentOverlay(false);
       }
     } catch (_) {}
@@ -732,7 +752,7 @@
       return;
     }
 
-    const canExecutePremove = !!(cfg.enabled && cfg.autoplayEnabled && cfg.premoveEnabled && lastSnap && lastSnap.viewPly === null);
+    const canExecutePremove = !!(cfg.enabled && cfg.premoveEnabled && lastSnap && lastSnap.viewPly === null);
 
     // Fast path: if ponder already verified this exact arrival FEN & best move, execute immediately
     const hitPlan = ponderState.plans && ponderState.plans[targetFen];
@@ -825,11 +845,18 @@
     const san = built.sans[ply - 1] || uci;
     const prevRec = ply >= 2 ? liveReviewState.recs[ply - 2] : null;
 
-    HUD.updateLiveReviewStrip(true, null, `Evaluating ${san}...`);
+    HUD.updateLiveReviewStrip(true, null, `Stockfish evaluating ${san}...`);
 
     try {
-      const beforeRes = legalBefore > 1 ? await evaluateFenForReview(fenBefore, cfg.reviewSource, null) : null;
-      const afterRes = (legalBefore > 1 && legalAfter > 0) ? await evaluateFenForReview(fenAfter, cfg.reviewSource, null) : null;
+      const beforeRes = legalBefore > 1 ? await evaluateFenLiveStockfishOnly(fenBefore) : null;
+      const afterRes = (legalBefore > 1 && legalAfter > 0) ? await evaluateFenLiveStockfishOnly(fenAfter) : null;
+
+      if ((legalBefore > 1 && !beforeRes) || (legalBefore > 1 && legalAfter > 0 && !afterRes)) {
+        HUD.updateLiveReviewStrip(true, null, `Live Review: Stockfish unavailable for ${san}`);
+        addLog("LIVE REVIEW", `Skipped ${san} — Stockfish/Lichess unavailable (no local fallback).`);
+        return;
+      }
+
       const rec = Core.ReviewHelpers.classifyPlyWithEvalData({
         ply,
         uci,
@@ -842,7 +869,7 @@
         d0: beforeRes && beforeRes.d0,
         d1: afterRes ? afterRes.d0 : null,
         secondWhiteCp: beforeRes ? beforeRes.secondWhiteCp : null,
-        backendLabel: (beforeRes && beforeRes.backendLabel) || "Claude 6.0 Local",
+        backendLabel: (beforeRes && beforeRes.backendLabel) || "Stockfish API",
       });
 
       if (rec) {
@@ -851,7 +878,7 @@
         const clsStyle = Core.CLS_STYLES[rec.cls];
         const mNum = Math.floor((ply + 1) / 2);
         const prefix = ply % 2 === 1 ? `${mNum}. ` : `${mNum}... `;
-        const txt = `${prefix}${rec.san} • ${clsStyle ? clsStyle.label : rec.cls} (${Core.ReviewHelpers.formatWhiteEval(rec.evalAfter)})`;
+        const txt = `${prefix}${rec.san} • ${clsStyle ? clsStyle.label : rec.cls} (${Core.ReviewHelpers.formatWhiteEval(rec.evalAfter)}) [${rec.source}]`;
         HUD.updateLiveReviewStrip(true, rec, txt);
         addLog("LIVE REVIEW", txt);
 
@@ -949,9 +976,9 @@
           if (prog.afterRes && prog.fenAfter) liveReviewState.localRawCache.set(prog.fenAfter, prog.afterRes);
           if (prog.rec) {
             reviewState.plies[prog.ply - 1] = prog.rec;
-            reviewState.backendUsed = prog.rec.source || "Claude 6.0 Local";
+            reviewState.backendUsed = prog.rec.source || "Claude 7.0 Local";
           }
-          reviewState.progressText = `Evaluated ${prog.ply} / ${total} (Claude 6.0 Local)...`;
+          reviewState.progressText = `Evaluated ${prog.ply} / ${total} (Claude 7.0 Local)...`;
           HUD.updateReviewUI(reviewState);
           if (reviewState.viewPly === prog.ply) renderCurrentOverlay(false);
         }
@@ -1063,7 +1090,7 @@
         tryEmitReadyPlies();
         const hasMissing = reviewState.plies.some((p) => !p);
         if (hasMissing) {
-          reviewState.progressText = "Finishing remaining positions with fast Local C6...";
+          reviewState.progressText = "Finishing remaining positions with fast Local C7...";
           HUD.updateReviewUI(reviewState);
           await runLocalBatchForRemaining();
         }
@@ -1120,7 +1147,7 @@
       return;
     }
 
-    // Only draw move arrows if Claude 6 has COMMITTED a decision for this exact current FEN
+    // Only draw move arrows if Claude 7 has COMMITTED a decision for this exact current FEN
     const isCommittedMatch = !!(committedAnalysis && committedAnalysis.committed && committedAnalysis.fen === lastSnap.fen);
     const candidates = isCommittedMatch ? committedAnalysis.candidates : [];
     const previewIndex = isCommittedMatch ? (committedAnalysis.previewIndex || 0) : 0;
@@ -1275,7 +1302,10 @@
         HUD.updateThreats(Core.scanThreats(stateObj.board, cfg.selectedSide, stateObj), cfg.selectedSide);
       }
 
-      // Trigger Live Review on newly played ply
+      // Trigger Live Review & asynchronous Stockfish Eval Bar on FEN change (never blocks move search)
+      if (cfg.enabled) {
+        updateLiveStockfishBar(snap.fen);
+      }
       if (cfg.enabled && cfg.liveReviewEnabled && snap.ply >= 1 && snap.ply > liveReviewState.lastEvaluatedPly) {
         runLiveReviewForPly(snap, snap.ply);
       }
@@ -1298,8 +1328,8 @@
       }
     }
 
-    // Trigger opponent-turn pondering if user enabled Ponder/Premove mid-opponent-turn
-    if (!fenChanged && cfg.enabled && cfg.ponderEnabled && snap.turn !== cfg.selectedSide && !snap.over && snap.viewPly === null && ponderState.fenRequested !== snap.fen) {
+    // Trigger opponent-turn pondering/premove scanning if enabled mid-opponent-turn
+    if (!fenChanged && cfg.enabled && (cfg.ponderEnabled || cfg.premoveEnabled) && snap.turn !== cfg.selectedSide && !snap.over && snap.viewPly === null && ponderState.fenRequested !== snap.fen) {
       runPonder(snap.fen);
     }
 
@@ -1420,14 +1450,8 @@
       },
       onTogglePonder: () => {
         const next = !cfg.ponderEnabled;
-        if (!next) {
-          ponderState.premove = null;
-          ponderState.activePremove = null;
-          ponderState.fenRequested = "";
-        } else {
-          ponderState.fenRequested = "";
-        }
-        saveSettings({ ponderEnabled: next, premoveEnabled: next ? cfg.premoveEnabled : false });
+        ponderState.fenRequested = "";
+        saveSettings({ ponderEnabled: next });
         HUD.setStatus(next ? "Opponent-turn pondering enabled." : "Pondering disabled.", Core.THEME.accent2);
       },
       onTogglePremove: () => {
@@ -1436,14 +1460,12 @@
           ponderState.premove = null;
           ponderState.activePremove = null;
           saveSettings({ premoveEnabled: false });
-          HUD.setStatus("Premove advisory disabled.", Core.THEME.muted);
+          HUD.setStatus("Smart Premoves disabled.", Core.THEME.muted);
         } else {
           ponderState.fenRequested = "";
-          saveSettings({ ponderEnabled: true, premoveEnabled: true });
+          saveSettings({ premoveEnabled: true });
           HUD.setStatus(
-            cfg.autoplayEnabled
-              ? "Premove & Ponder ON — auto-plays prepared move on opponent reply."
-              : "Premove & Ponder ON — red dashed arrow shows move to prepare.",
+            "Smart Premoves ON — verified Forced Mates, Recaptures, Forced Replies & Book lines.",
             Core.THEME.success
           );
         }
@@ -1453,7 +1475,7 @@
         HUD.setStatus("Engine memory & transposition table cleared.", Core.THEME.success);
       },
       onCopyLog: () => {
-        const text = gameLog.length > 0 ? gameLog.join("\n") : "[Claude 6] No game log entries yet.";
+        const text = gameLog.length > 0 ? gameLog.join("\n") : "[Claude 7] No game log entries yet.";
         copyTextToClipboard(text).then(() => {
           HUD.setStatus(`Copied ${gameLog.length} log entries to clipboard.`, Core.THEME.success);
         });
@@ -1524,7 +1546,7 @@
           HUD.syncSettingsUI(cfg);
           if (prevHud !== cfg.hudVisible) HUD.setVisible(cfg.hudVisible !== false);
           if (!cfg.autoplayEnabled || !cfg.enabled) cancelAutoplay();
-          if (!cfg.ponderEnabled || !cfg.premoveEnabled) {
+          if (!cfg.premoveEnabled) {
             ponderState.premove = null;
             ponderState.activePremove = null;
           }
@@ -1661,7 +1683,7 @@
       }
     });
 
-    addLog("BOOT", "Claude 6 Gemini Edition mounted (100% local MV3).");
+    addLog("BOOT", "Claude 7 (Speed & Strength) mounted (100% local MV3).");
     setInterval(pollTick, 55);
     setTimeout(pollTick, 90);
   }

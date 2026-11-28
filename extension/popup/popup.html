@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Claude 6 — Gemini Edition Cockpit</title>
+  <title>Claude 7 — Speed &amp; Strength Cockpit</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -12,8 +12,8 @@
     <header class="header">
       <div class="title-row">
         <div class="brand-left">
-          <img src="../icons/icon48.png" alt="Claude 6" class="brand-icon" />
-          <div class="title">Claude <span class="coral">6</span> <span class="sub">GEMINI EDITION</span></div>
+          <img src="../icons/icon48.png" alt="Claude 7" class="brand-icon" />
+          <div class="title">Claude <span class="coral">7</span> <span class="sub">SPEED &amp; STRENGTH</span></div>
         </div>
         <div class="win-btns">
           <button id="hdr-hud-btn" class="hdr-pill-btn" title="Show/Hide Floating In-Page HUD">HUD: ON</button>
@@ -49,7 +49,7 @@
 
         <div class="panel">
           <div class="eval-head">
-            <span class="eval-title">POSITION EVALUATION</span>
+            <span class="eval-title">LIVE EVAL <span id="eval-src-badge" style="font-size:9px;padding:1px 5px;border-radius:5px;background:#1C4838;color:#4AC688;margin-left:3px;">STOCKFISH</span></span>
             <span id="win-pct-lbl" class="win-pct">W 50% | B 50%</span>
             <span id="eval-text" class="eval-val">EQUAL</span>
           </div>
@@ -164,7 +164,7 @@
           <button id="set-reset-win-btn" class="btn settings-btn">RESET HUD WINDOW</button>
           <button id="set-best-only-btn" class="btn settings-btn">BEST MOVE ONLY: OFF</button>
           <button id="set-ponder-btn" class="btn settings-btn">PONDER: OFF</button>
-          <button id="set-premove-btn" class="btn settings-btn">PREMOVE: needs Ponder</button>
+          <button id="set-premove-btn" class="btn settings-btn">PREMOVE: OFF</button>
           <button id="set-new-game-btn" class="btn settings-btn">NEW GAME (CLEAR MEMORY)</button>
           <button id="set-copy-log-btn" class="btn settings-btn">COPY GAME LOG</button>
           <button id="set-clear-log-btn" class="btn settings-btn">CLEAR GAME LOG</button>
@@ -215,12 +215,11 @@
         </div>
 
         <div class="panel mode-info">
-          CLAUDE 6 ENGINE • ProbCut + History Leaf Pruning + 32K Incremental Pawn Hash + Precomputed Tables<br>
-          INSTANT / BLITZ / DEEP • high-NPS iterative deepening with Grandmaster depth<br>
-          STYLE • 13 styles (Normal + all styles can play gambits when enabled)<br>
-          FAIR PLAY • advisory-only natural think pacing + bounded candidate variance (Off = max strength)<br>
-          PREMOVE • advisory red dashed arrow + post-reply safety check (only auto-plays if Autoplay is ON)<br>
-          BOOK • 212 named opening lines incl. Alien, Martian, Danish, Halloween &amp; Englund gambits
+          CLAUDE 7 ENGINE • King-Sac Search Extension + Fixed History + Rapid Instant (~200ms)<br>
+          INSTANT / BLITZ / DEEP • high-NPS iterative deepening with +200-300 Elo calibrated tiers<br>
+          PREMOVE • classifies Forced Mate, Recaptures, Forced Responses &amp; Safe Opening Lines<br>
+          LIVE BAR &amp; REVIEW • strictly Stockfish / Lichess Cloud verified (zero local fallback)<br>
+          BOOK • 221 named opening lines incl. Witty Alien Gambit (7.Bc4+ / 8.Qd3+), Martian &amp; Danish gambits
         </div>
       </section>
     </main>

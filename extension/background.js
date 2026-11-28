@@ -1,4 +1,4 @@
-// Claude 5 — Background Service Worker (100% Free & Local, Cloud Review Relay Only)
+// Claude 7 — Background Service Worker (100% Free & Local Engine, Stockfish & Lichess Live Eval Relay)
 "use strict";
 
 const DEFAULT_SETTINGS = {
@@ -29,6 +29,9 @@ const DEFAULT_SETTINGS = {
   autoplayFixedDelay: 1000,
 };
 
+const DEAD_HOST_COOLDOWN_MS = 5 * 60 * 1000;
+let chessApiDeadUntil = 0;
+
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.get(["claudeSettings"], (res) => {
     const merged = Object.assign({}, DEFAULT_SETTINGS, (res && res.claudeSettings) || {});
@@ -36,7 +39,7 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
-async function fetchJsonWithTimeout(url, options, timeoutMs = 2200) {
+async function fetchJsonWithTimeout(url, options, timeoutMs = 2400) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -51,37 +54,54 @@ async function fetchJsonWithTimeout(url, options, timeoutMs = 2200) {
   }
 }
 
-async function queryStockfishApi(fen, searchmoves) {
-  const payload = { fen, depth: 12, variants: searchmoves ? 1 : 3 };
+async function queryChessApi(fen, searchmoves) {
+  if (Date.now() < chessApiDeadUntil) return { ok: false };
+  const payload = { fen, depth: 13, variants: searchmoves ? 1 : 3 };
   if (searchmoves) payload.searchmoves = searchmoves;
-
-  const primary = await fetchJsonWithTimeout("https://chess-api.com/v1", {
+  const res = await fetchJsonWithTimeout("https://chess-api.com/v1", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-  }, 2200);
-
-  if (primary.ok && primary.data) {
-    return { ok: true, provider: "Stockfish API", data: primary.data };
+  }, 1800);
+  if (res.ok && res.data) {
+    return { ok: true, provider: "Stockfish API", data: res.data };
   }
-
-  if (!searchmoves) {
-    const url = "https://stockfish.online/api/s/v2.php?fen=" + encodeURIComponent(fen) + "&depth=12";
-    const fallback = await fetchJsonWithTimeout(url, { method: "GET" }, 2200);
-    if (fallback.ok && fallback.data && fallback.data.success) {
-      return { ok: true, provider: "Stockfish Online API", data: fallback.data };
-    }
+  if (!res.status) {
+    chessApiDeadUntil = Date.now() + DEAD_HOST_COOLDOWN_MS;
   }
   return { ok: false };
 }
 
+async function queryStockfishApi(fen, searchmoves) {
+  if (searchmoves) {
+    return queryChessApi(fen, searchmoves);
+  }
+
+  // stockfish.online responds reliably in ~500-900ms without hitting dead chess-api.com first
+  const url = "https://stockfish.online/api/s/v2.php?fen=" + encodeURIComponent(fen) + "&depth=13";
+  const primary = await fetchJsonWithTimeout(url, { method: "GET" }, 2600);
+  if (primary.ok && primary.data && primary.data.success) {
+    return { ok: true, provider: "Stockfish Online API", data: primary.data };
+  }
+
+  return queryChessApi(fen, null);
+}
+
 async function queryLichessApi(fen) {
   const url = "https://lichess.org/api/cloud-eval?fen=" + encodeURIComponent(fen) + "&multiPv=3";
-  const res = await fetchJsonWithTimeout(url, { method: "GET" }, 2000);
+  const res = await fetchJsonWithTimeout(url, { method: "GET" }, 1600);
   if (res.ok && res.data && Array.isArray(res.data.pvs) && res.data.pvs.length > 0) {
     return { ok: true, provider: "Lichess Cloud", data: res.data };
   }
   return { ok: false };
+}
+
+async function queryAutoStockfish(fen, searchmoves) {
+  if (!searchmoves) {
+    const lichess = await queryLichessApi(fen);
+    if (lichess.ok) return lichess;
+  }
+  return queryStockfishApi(fen, searchmoves);
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -97,6 +117,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     (async () => {
       if (backend === "lichess") {
         sendResponse(await queryLichessApi(fen));
+      } else if (backend === "auto") {
+        sendResponse(await queryAutoStockfish(fen, searchmoves));
       } else {
         sendResponse(await queryStockfishApi(fen, searchmoves));
       }

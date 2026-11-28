@@ -1,4 +1,4 @@
-// Claude 6 Gemini Edition — Full 520x600 Roblox-Inspired Popup Cockpit Controller
+// Claude 7 — Full 520x600 Roblox-Inspired Popup Cockpit Controller
 "use strict";
 
 (function () {
@@ -71,6 +71,7 @@
     modeBtn: $("mode-btn"),
     autoBtn: $("auto-btn"),
     openingLbl: $("opening-lbl"),
+    evalSrcBadge: $("eval-src-badge"),
     winPctLbl: $("win-pct-lbl"),
     evalText: $("eval-text"),
     evalFill: $("eval-fill"),
@@ -158,7 +159,7 @@
   function reviewSourceLabel(src) {
     if (src === "Stockfish") return "STOCKFISH";
     if (src === "Lichess") return "LICHESS CLOUD";
-    if (src === "Local") return "LOCAL C6";
+    if (src === "Local") return "LOCAL C7";
     return "AUTO (SF/LI)";
   }
 
@@ -274,10 +275,10 @@
     els.setPonderBtn.textContent = cfg.ponderEnabled ? "PONDER: ON" : "PONDER: OFF";
     els.setPonderBtn.style.background = cfg.ponderEnabled ? "#4AC688" : "#26232C";
 
-    const premoveOn = cfg.premoveEnabled && cfg.ponderEnabled;
-    els.setPremoveBtn.textContent = !cfg.ponderEnabled ? "PREMOVE: needs Ponder" : (premoveOn ? "PREMOVE: ON" : "PREMOVE: OFF");
+    const premoveOn = !!cfg.premoveEnabled;
+    els.setPremoveBtn.textContent = premoveOn ? "PREMOVE: ON" : "PREMOVE: OFF";
     els.setPremoveBtn.style.background = premoveOn ? "#EC4038" : "#26232C";
-    els.setPremoveBtn.style.opacity = cfg.ponderEnabled ? "1" : "0.55";
+    els.setPremoveBtn.style.opacity = "1";
 
     els.setFairPlayBtn.textContent = "FAIR PLAY: " + String(cfg.fairPlay).toUpperCase();
     els.setFairPlayBtn.style.background = cfg.fairPlay === "Off" ? "#26232C" : (cfg.fairPlay === "Balanced" ? "#7AA2F7" : "#F0B84C");
@@ -335,7 +336,13 @@
     els.autoplayControls.classList.toggle("disabled", !cfg.autoplayEnabled);
   }
 
-  function renderEvalBar(whiteScore) {
+  function renderEvalBar(whiteScore, sourceTag) {
+    if (els.evalSrcBadge && sourceTag) {
+      els.evalSrcBadge.textContent = sourceTag;
+      const isSf = /stockfish|lichess|sf/i.test(sourceTag);
+      els.evalSrcBadge.style.background = isSf ? "#1C4838" : "#26304C";
+      els.evalSrcBadge.style.color = isSf ? "#4AC688" : "#7AA2F7";
+    }
     const clampedScore = Math.max(-1100, Math.min(1100, Number(whiteScore) || 0));
     const ratio = Math.max(0.05, Math.min(0.95, 0.5 + clampedScore / 2200));
     els.evalFill.style.width = `${(ratio * 100).toFixed(1)}%`;
@@ -411,6 +418,10 @@
         }
       });
 
+      const sf = ui.stockfishEval || {};
+      const sfScore = typeof sf.whiteCp === "number" ? sf.whiteCp : null;
+      const sfTag = sf.sourceLabel && /lichess/i.test(sf.sourceLabel) ? "LICHESS SF" : "STOCKFISH";
+
       const best = list[idx];
       if (!best) {
         els.bestBadgeTxt.textContent = "READY";
@@ -418,7 +429,7 @@
         els.bestMoveTxt.textContent = "-- → --";
         els.bestSanTxt.textContent = "--";
         els.expectedReplyTxt.textContent = "Expected reply: --";
-        renderEvalBar(ui.evalWhiteScore || 0);
+        renderEvalBar(sfScore != null ? sfScore : (ui.evalWhiteScore || 0), sfScore != null ? sfTag : (ui.evalSource || "STOCKFISH"));
       } else {
         if (ui.calculating && ui.keepCommitted) {
           els.bestBadgeTxt.textContent = ui.calcDepth > 0 ? `RE-CALCULATING • DEPTH ${ui.calcDepth}` : "RE-CALCULATING...";
@@ -438,7 +449,7 @@
         els.expectedReplyTxt.textContent = best.replyDisplay
           ? `Expected reply: ${best.replyDisplay}  (${best.replySan || best.replyUci})`
           : "Expected reply: not reached at this depth";
-        renderEvalBar(best.score);
+        renderEvalBar(sfScore != null && !sf.unavailable ? sfScore : best.score, sfScore != null && !sf.unavailable ? sfTag : "CLAUDE 7");
       }
     }
 
@@ -607,14 +618,14 @@
       toggleBestOnly: () => savePatchLocal({ bestMoveOnly: !cfg.bestMoveOnly }),
       togglePonder: () => {
         const next = !cfg.ponderEnabled;
-        savePatchLocal({ ponderEnabled: next, premoveEnabled: next ? cfg.premoveEnabled : false }, next ? "Pondering enabled." : "Pondering disabled.");
+        savePatchLocal({ ponderEnabled: next }, next ? "Pondering enabled." : "Pondering disabled.");
       },
       togglePremove: () => {
         const next = !cfg.premoveEnabled;
         if (!next) {
-          savePatchLocal({ premoveEnabled: false }, "Premove advisory disabled.");
+          savePatchLocal({ premoveEnabled: false }, "Smart Premoves disabled.");
         } else {
-          savePatchLocal({ ponderEnabled: true, premoveEnabled: true }, "Premove & Ponder ON — red dashed arrow shows move to prepare.");
+          savePatchLocal({ premoveEnabled: true }, "Smart Premoves ON — verified Forced Mates, Recaptures, Forced Replies & Book lines.");
         }
       },
       cycleFairPlay: () => {

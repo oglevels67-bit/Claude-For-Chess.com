@@ -116,6 +116,7 @@ export interface ClaudeCoreAPI {
   ReviewHelpers: {
     sourceOrder: string[];
     winPct: (cp: number) => number;
+    apiDataToWhiteScore: (d: Record<string, unknown>) => number;
     sourceDisplayLabel: (mode: string) => string;
     formatWhiteEval: (cp: number) => string;
     buildPositions: (startFen: string, ucis: string[], sans?: string[]) => { fens: string[]; legalCounts: number[]; sans: string[] } | null;
@@ -164,7 +165,7 @@ export interface ClaudeCoreAPI {
     error?: string;
   };
   computePonderPremove: (fenOpponentTurn: string, side: string, opts?: Record<string, unknown>) => {
-    premove: { uci: string; fromSq: string; toSq: string; confidence: number } | null;
+    premove: { uci: string; fromSq: string; toSq: string; confidence: number; category?: string; reason?: string } | null;
     plans: Record<string, { candidates: FormattedCandidate[]; depth: number; opening: string | null; gambit: unknown }>;
   } | null;
   revalidatePremove: (fen: string, uci: string, side: string, opts?: { fast?: boolean }) => {

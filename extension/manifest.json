@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Claude 5 — Grandmaster Chess Cockpit",
-  "short_name": "Claude 5",
-  "version": "6.0.0",
-  "description": "Free, 100% local Claude 6 Gemini Edition chess engine, tactical threat scanner, FairPlay pacing, live/post-game review, and dark-glass cockpit for Chess.com and Lichess.",
+  "name": "Claude 7 — Grandmaster Chess Cockpit",
+  "short_name": "Claude 7",
+  "version": "7.0.0",
+  "description": "Free Claude 7 engine (+200-300 Elo calibrated tiers), intelligent safety-verified premoves, Alien Gambit mastery, and Stockfish live evaluation & review for Chess.com and Lichess.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -11,7 +11,7 @@
   },
   "action": {
     "default_popup": "popup/popup.html",
-    "default_title": "Claude 5 — Chess Cockpit",
+    "default_title": "Claude 7 — Chess Cockpit",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

@@ -97,6 +97,74 @@ function sqToCoords(sq: string, flipped: boolean) {
   };
 }
 
+const PREMOVE_CAT_SHORT: Record<string, string> = {
+  FORCED_MATE: 'MATE',
+  RECAPTURE: 'RECAP',
+  FORCED_RESPONSE: 'FORCED',
+  OPENING_BOOK: 'BOOK',
+};
+
+interface StockfishEvalPayload {
+  d0: Record<string, unknown>;
+  secondWhiteCp: number | null;
+  backendLabel: string;
+}
+
+async function fetchWithTimeout(url: string, timeoutMs = 4500): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: ctrl.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function fetchLichessCloudEval(fen: string, apiToWhiteScore?: (d: Record<string, unknown>) => number): Promise<StockfishEvalPayload | null> {
+  try {
+    const resp = await fetchWithTimeout(`https://lichess.org/api/cloud-eval?fen=${encodeURIComponent(fen)}&multiPv=3`, 4000);
+    if (!resp.ok) return null;
+    const d = await resp.json();
+    if (!d || !Array.isArray(d.pvs) || !d.pvs[0]) return null;
+    const toApi = (pv: { moves?: string; mate?: number; cp?: number }) => {
+      const movesArr = String(pv.moves || '').split(/\s+/).filter(Boolean);
+      return {
+        move: (movesArr[0] || '').toLowerCase(),
+        mate: pv.mate != null ? Number(pv.mate) : undefined,
+        centipawns: pv.cp != null ? Number(pv.cp) : undefined,
+        pv: movesArr,
+        source: 'Lichess Cloud',
+      };
+    };
+    const primary = toApi(d.pvs[0]);
+    const secondWhiteCp = d.pvs[1] && apiToWhiteScore ? apiToWhiteScore(toApi(d.pvs[1])) : null;
+    return { d0: primary, secondWhiteCp, backendLabel: 'Lichess Cloud' };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchStockfishOnlineEval(fen: string): Promise<StockfishEvalPayload | null> {
+  try {
+    const resp = await fetchWithTimeout(`https://stockfish.online/api/s/v2.php?fen=${encodeURIComponent(fen)}&depth=13`, 5000);
+    if (!resp.ok) return null;
+    const d = await resp.json();
+    if (!d || d.success === false) return null;
+    const bestUci = String(d.bestmove ? String(d.bestmove).split(' ')[1] || '' : d.move || '').toLowerCase();
+    if (!bestUci) return null;
+    const primary: Record<string, unknown> = {
+      move: bestUci,
+      mate: d.mate != null ? Number(d.mate) : undefined,
+      centipawns: typeof d.evaluation === 'number' ? Math.round(d.evaluation * 100) : undefined,
+      pv: typeof d.continuation === 'string' ? d.continuation.split(/\s+/).filter(Boolean) : [bestUci],
+      source: 'Stockfish.online',
+    };
+    return { d0: primary, secondWhiteCp: null, backendLabel: 'Stockfish.online' };
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const C1 = window.Claude1;
   const Core = window.ClaudeCore;
@@ -130,7 +198,7 @@ export default function App() {
   const [premoveEnabled, setPremoveEnabled] = useState(false);
   const [fairPlay, setFairPlay] = useState('Off');
   const [allowGambitsAnyStyle, setAllowGambitsAnyStyle] = useState(true);
-  const [reviewSource, setReviewSource] = useState('Local');
+  const [reviewSource, setReviewSource] = useState('Auto');
   const [liveReviewEnabled, setLiveReviewEnabled] = useState(true);
   const [autoplayEnabled, setAutoplayEnabled] = useState(false);
 
@@ -148,12 +216,29 @@ export default function App() {
     openingTag?: { text: string; uci: string; warm: boolean } | null;
     fairPlayHumanized?: boolean;
   }>({});
-  const [premove, setPremove] = useState<{ uci: string; fromSq: string; toSq: string; confidence: number; manual?: boolean; originFen?: string } | null>(null);
+  const [premove, setPremove] = useState<{
+    uci: string;
+    fromSq: string;
+    toSq: string;
+    confidence: number;
+    category?: string;
+    reason?: string;
+    manual?: boolean;
+    originFen?: string;
+  } | null>(null);
   const [liveRec, setLiveRec] = useState<ReviewRecord | null>(null);
+  const [liveReviewStatus, setLiveReviewStatus] = useState<string | null>(null);
+  const [stockfishBar, setStockfishBar] = useState<{
+    fen: string;
+    whiteCp: number | null;
+    sourceLabel: string;
+    pending: boolean;
+    unavailable: boolean;
+  }>({ fen: '', whiteCp: null, sourceLabel: 'STOCKFISH', pending: false, unavailable: false });
   const [animBanner, setAnimBanner] = useState<AnimBannerState | null>(null);
   const [statusText, setStatusText] = useState('Ready — make a move or press Analyze.');
   const [statusColor, setStatusColor] = useState('#A8A199');
-  const [gameLog, setGameLog] = useState<string[]>(['[BOOT] Claude 6 Gemini Edition local engine ready.']);
+  const [gameLog, setGameLog] = useState<string[]>(['[BOOT] Claude 7 Speed & Strength engine ready.']);
 
   // Post-Game Review state
   const [reviewing, setReviewing] = useState(false);
@@ -168,7 +253,18 @@ export default function App() {
   const bannerTimerRef = useRef<number | null>(null);
   const reviewCancelRef = useRef(false);
   const evalCacheRef = useRef<Map<string, { primary: Record<string, unknown>; secondWhiteCp: number | null }>>(new Map());
-  const premoveRef = useRef<{ uci: string; fromSq: string; toSq: string; confidence: number; manual?: boolean; originFen?: string } | null>(null);
+  const stockfishCacheRef = useRef<Map<string, StockfishEvalPayload>>(new Map());
+  const stockfishBarSerialRef = useRef(0);
+  const premoveRef = useRef<{
+    uci: string;
+    fromSq: string;
+    toSq: string;
+    confidence: number;
+    category?: string;
+    reason?: string;
+    manual?: boolean;
+    originFen?: string;
+  } | null>(null);
   const executedPremoveKeyRef = useRef<string>('');
   const liveRecsRef = useRef<(ReviewRecord | null)[]>([]);
   const fenRef = useRef(fen);
@@ -231,47 +327,94 @@ export default function App() {
     }, 450);
   }, []);
 
-  const runLiveReviewForMove = useCallback(
-    (fenBefore: string, fenAfter: string, uci: string, san: string, plyNum: number) => {
-      if (!Core || !C1 || !liveReviewEnabled) return;
-      window.setTimeout(() => {
-        const legalBefore = (C1.legalMoves(fenBefore) || []).length;
-        const legalAfter = (C1.legalMoves(fenAfter) || []).length;
-        let ev0: { primary: Record<string, unknown>; secondWhiteCp: number | null } | null = null;
-        if (legalBefore > 1) {
-          ev0 = evalCacheRef.current.get(fenBefore) || Core.ReviewHelpers.localEvalPosition(fenBefore, null, { fast: true });
-          if (ev0) evalCacheRef.current.set(fenBefore, ev0);
-        }
-        let ev1: { primary: Record<string, unknown>; secondWhiteCp: number | null } | null = null;
-        if (legalBefore > 1 && legalAfter > 0) {
-          ev1 = evalCacheRef.current.get(fenAfter) || Core.ReviewHelpers.localEvalPosition(fenAfter, null, { fast: true });
-          if (ev1) evalCacheRef.current.set(fenAfter, ev1);
-        }
-        const rec = Core.ReviewHelpers.classifyPlyWithEvalData({
-          ply: plyNum,
-          uci,
-          fenBefore,
-          fenAfter,
-          legalBefore,
-          legalAfter,
-          prevRec: plyNum >= 2 ? liveRecsRef.current[plyNum - 2] : null,
-          san,
-          d0: ev0 ? ev0.primary : null,
-          d1: ev1 ? ev1.primary : null,
-          secondWhiteCp: ev0 ? ev0.secondWhiteCp : null,
-          backendLabel: 'Claude 6.0 Local',
-        });
-        if (rec) {
-          liveRecsRef.current[plyNum - 1] = rec;
-          setLiveRec(rec);
-          appendLog('LIVE REVIEW', `${san} -> ${rec.cls.toUpperCase()} (${Core.ReviewHelpers.formatWhiteEval(rec.evalAfter)})`);
-          if (rec.cls === 'great' || rec.cls === 'brilliant') {
-            triggerPillAnimation(rec.cls, uci.slice(0, 2), uci.slice(2, 4));
-          }
-        }
-      }, 20);
+  // Strictly Stockfish / Lichess Cloud ONLY — zero fallback to Claude Local engine
+  const fetchStockfishOnly = useCallback(
+    async (targetFen: string, sourcePref = reviewSource): Promise<StockfishEvalPayload | null> => {
+      if (!Core || !targetFen) return null;
+      const pref = sourcePref === 'Lichess' ? 'Lichess' : sourcePref === 'Stockfish' ? 'Stockfish' : 'Auto';
+      const cacheKey = `${targetFen}|${pref}`;
+      const hit = stockfishCacheRef.current.get(cacheKey);
+      if (hit) return hit;
+
+      const apiToWhite = (d: Record<string, unknown>) => Core.ReviewHelpers.apiDataToWhiteScore(d);
+      let res: StockfishEvalPayload | null = null;
+      if (pref === 'Lichess') {
+        res = await fetchLichessCloudEval(targetFen, apiToWhite);
+      } else if (pref === 'Stockfish') {
+        res = await fetchStockfishOnlineEval(targetFen);
+      } else {
+        res = (await fetchLichessCloudEval(targetFen, apiToWhite)) || (await fetchStockfishOnlineEval(targetFen));
+      }
+
+      if (res) {
+        if (stockfishCacheRef.current.size > 400) stockfishCacheRef.current.clear();
+        stockfishCacheRef.current.set(cacheKey, res);
+      }
+      return res;
     },
-    [Core, C1, liveReviewEnabled, appendLog, triggerPillAnimation]
+    [Core, reviewSource]
+  );
+
+  const syncLiveStockfishBar = useCallback(
+    async (targetFen: string) => {
+      if (!Core || !targetFen || !aiEnabled) return;
+      const serial = ++stockfishBarSerialRef.current;
+      setStockfishBar({ fen: targetFen, whiteCp: null, sourceLabel: 'STOCKFISH', pending: true, unavailable: false });
+      const res = await fetchStockfishOnly(targetFen);
+      if (serial !== stockfishBarSerialRef.current || fenRef.current !== targetFen) return;
+      if (res && res.d0) {
+        const whiteCp = Core.ReviewHelpers.apiDataToWhiteScore(res.d0);
+        setStockfishBar({ fen: targetFen, whiteCp, sourceLabel: res.backendLabel, pending: false, unavailable: false });
+      } else {
+        setStockfishBar({ fen: targetFen, whiteCp: null, sourceLabel: 'STOCKFISH', pending: false, unavailable: true });
+      }
+    },
+    [Core, aiEnabled, fetchStockfishOnly]
+  );
+
+  const runLiveReviewForMove = useCallback(
+    async (fenBefore: string, fenAfter: string, uci: string, san: string, plyNum: number) => {
+      if (!Core || !C1 || !liveReviewEnabled) return;
+      const legalBefore = (C1.legalMoves(fenBefore) || []).length;
+      const legalAfter = (C1.legalMoves(fenAfter) || []).length;
+      setLiveRec(null);
+      setLiveReviewStatus(`Stockfish evaluating ${san}...`);
+
+      const ev0 = legalBefore > 1 ? await fetchStockfishOnly(fenBefore) : null;
+      const ev1 = legalBefore > 1 && legalAfter > 0 ? await fetchStockfishOnly(fenAfter) : null;
+
+      if ((legalBefore > 1 && !ev0) || (legalBefore > 1 && legalAfter > 0 && !ev1)) {
+        setLiveRec(null);
+        setLiveReviewStatus(`Live Review: Stockfish unavailable for ${san}`);
+        appendLog('LIVE REVIEW', `Skipped ${san} — Stockfish/Lichess unavailable (no local fallback).`);
+        return;
+      }
+
+      const rec = Core.ReviewHelpers.classifyPlyWithEvalData({
+        ply: plyNum,
+        uci,
+        fenBefore,
+        fenAfter,
+        legalBefore,
+        legalAfter,
+        prevRec: plyNum >= 2 ? liveRecsRef.current[plyNum - 2] : null,
+        san,
+        d0: ev0 ? ev0.d0 : null,
+        d1: ev1 ? ev1.d0 : null,
+        secondWhiteCp: ev0 ? ev0.secondWhiteCp : null,
+        backendLabel: (ev0 && ev0.backendLabel) || 'Stockfish API',
+      });
+      if (rec) {
+        liveRecsRef.current[plyNum - 1] = rec;
+        setLiveRec(rec);
+        setLiveReviewStatus(null);
+        appendLog('LIVE REVIEW', `${san} -> ${rec.cls.toUpperCase()} (${Core.ReviewHelpers.formatWhiteEval(rec.evalAfter)}) [${rec.source}]`);
+        if (rec.cls === 'great' || rec.cls === 'brilliant') {
+          triggerPillAnimation(rec.cls, uci.slice(0, 2), uci.slice(2, 4));
+        }
+      }
+    },
+    [Core, C1, liveReviewEnabled, fetchStockfishOnly, appendLog, triggerPillAnimation]
   );
 
   const runAnalysis = useCallback(
@@ -355,12 +498,13 @@ export default function App() {
       premoveRef.current = null;
       setPremove(null);
 
-      runLiveReviewForMove(curFen, nextFen, uci, san, nextPly);
+      void runLiveReviewForMove(curFen, nextFen, uci, san, nextPly);
+      void syncLiveStockfishBar(nextFen);
 
-      // Opponent turn -> ponder (without overwriting any manual premove) & optional opponentAutoReply
+      // Opponent turn -> ponder / premove verification (without overwriting manual premove) & optional opponentAutoReply
       const nextTurn = (nextFen.split(' ')[1] || 'w') === 'b' ? 'black' : 'white';
       if (nextTurn !== selectedSide) {
-        if (ponderEnabled && aiEnabled) {
+        if ((ponderEnabled || premoveEnabled) && aiEnabled) {
           window.setTimeout(() => {
             if (fenRef.current !== nextFen) return;
             if (premoveRef.current?.manual) return;
@@ -369,7 +513,10 @@ export default function App() {
               const pmObj = { ...pRes.premove, originFen: nextFen, manual: false };
               premoveRef.current = pmObj;
               setPremove(pmObj);
-              appendLog('PONDER', `Premove queued: ${pmObj.uci} (${pmObj.confidence}% consensus)`);
+              appendLog(
+                'PONDER',
+                `Premove queued: ${pmObj.uci} [${pmObj.category || 'VERIFIED'}] (${pmObj.confidence}%)${pmObj.reason ? ' — ' + pmObj.reason : ''}`
+              );
             }
           }, 20);
         }
@@ -408,11 +555,12 @@ export default function App() {
                   setLastMove({ from: replyBest.uci.slice(0, 2), to: replyBest.uci.slice(2, 4) });
                   setCommittedFen('');
                   setCandidates([]);
-                  runLiveReviewForMove(nextFen, afterReplyFen, replyBest.uci, replySan, nextPly + 1);
+                  void runLiveReviewForMove(nextFen, afterReplyFen, replyBest.uci, replySan, nextPly + 1);
+                  void syncLiveStockfishBar(afterReplyFen);
 
                   const pmKey = `${afterReplyFen}|${armedPremove?.uci || ''}`;
-                  const canCheckPm = armedPremove && (armedPremove.manual || (ponderEnabled && premoveEnabled)) && executedPremoveKeyRef.current !== pmKey;
-                  const canAutoExecPm = !!(armedPremove && (armedPremove.manual || autoplayEnabled));
+                  const canCheckPm = armedPremove && (armedPremove.manual || premoveEnabled) && executedPremoveKeyRef.current !== pmKey;
+                  const canAutoExecPm = !!(armedPremove && (armedPremove.manual || premoveEnabled));
                   if (canCheckPm && armedPremove) {
                     const legalReply = C1.legalMoves(afterReplyFen) || [];
                     const afterState = Core.fenToBoardState(afterReplyFen);
@@ -452,8 +600,8 @@ export default function App() {
         }
       } else {
         const pmKey = `${nextFen}|${queuedBeforeMove?.uci || ''}`;
-        const canCheckQueued = queuedBeforeMove && (queuedBeforeMove.manual || (ponderEnabled && premoveEnabled)) && executedPremoveKeyRef.current !== pmKey;
-        const canAutoExecQueued = !!(queuedBeforeMove && (queuedBeforeMove.manual || autoplayEnabled));
+        const canCheckQueued = queuedBeforeMove && (queuedBeforeMove.manual || premoveEnabled) && executedPremoveKeyRef.current !== pmKey;
+        const canAutoExecQueued = !!(queuedBeforeMove && (queuedBeforeMove.manual || premoveEnabled));
         if (canCheckQueued && queuedBeforeMove) {
           const legalReply = C1.legalMoves(nextFen) || [];
           const nextState = Core.fenToBoardState(nextFen);
@@ -487,7 +635,7 @@ export default function App() {
         }
       }
     },
-    [C1, Core, moveHistory.length, selectedSide, ponderEnabled, aiEnabled, style, premoveEnabled, autoplayEnabled, opponentAutoReply, autoAnalyze, runAnalysis, runLiveReviewForMove, appendLog, setFooter]
+    [C1, Core, moveHistory.length, selectedSide, ponderEnabled, aiEnabled, style, premoveEnabled, opponentAutoReply, autoAnalyze, runAnalysis, runLiveReviewForMove, syncLiveStockfishBar, appendLog, setFooter]
   );
 
   // Autoplay when enabled and on selectedSide's turn for a committed decision
@@ -504,10 +652,13 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [autoplayEnabled, aiEnabled, activeTab, searching, candidates, committedFen, fen, selectedSide, applyBoardMove]);
 
-  // Initial position auto-analyze on mount
+  // Initial position auto-analyze + Stockfish Live Eval Bar sync on mount
   useEffect(() => {
     if (aiEnabled && autoAnalyze && candidates.length === 0) {
       runAnalysis(START_FEN, 'white');
+    }
+    if (aiEnabled) {
+      void syncLiveStockfishBar(START_FEN);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -610,6 +761,7 @@ export default function App() {
     setLastMove(null);
     setAnimBanner(null);
     setLiveRec(null);
+    setLiveReviewStatus(null);
     premoveRef.current = null;
     setPremove(null);
     const turn = (preset.fen.split(' ')[1] || 'w') === 'b' ? 'black' : 'white';
@@ -618,10 +770,13 @@ export default function App() {
     if (aiEnabled && autoAnalyze) {
       window.setTimeout(() => runAnalysis(preset.fen, turn), 25);
     }
+    if (aiEnabled) {
+      void syncLiveStockfishBar(preset.fen);
+    }
     setFooter(`Loaded ${preset.label}.`, '#7AA2F7');
   };
 
-  const handleReviewGame = () => {
+  const handleReviewGame = async () => {
     if (!Core || !C1) return;
     if (reviewing) {
       reviewCancelRef.current = true;
@@ -652,7 +807,57 @@ export default function App() {
     setReviewPlies([...plies]);
     setReviewViewPly(total);
     setActiveTab('Review');
-    setReviewProgress(`Reviewing ${total} plies with Local C6 (FEN-cached)...`);
+
+    if (reviewSource !== 'Local') {
+      const srcLabel = Core.ReviewHelpers.sourceDisplayLabel(reviewSource);
+      setReviewProgress(`Reviewing ${total} plies with ${srcLabel}...`);
+      let lastBackend = srcLabel;
+      let missingCloud = 0;
+      for (let ply = 1; ply <= total; ply++) {
+        if (reviewCancelRef.current) return;
+        if (!plies[ply - 1]) {
+          const legalBefore = built.legalCounts[ply - 1] || 0;
+          const legalAfter = built.legalCounts[ply] || 0;
+          const ev0 = legalBefore > 1 ? await fetchStockfishOnly(built.fens[ply - 1], reviewSource) : null;
+          const ev1 = legalBefore > 1 && legalAfter > 0 ? await fetchStockfishOnly(built.fens[ply], reviewSource) : null;
+          if (reviewCancelRef.current) return;
+          if ((legalBefore > 1 && !ev0) || (legalBefore > 1 && legalAfter > 0 && !ev1)) {
+            missingCloud++;
+          } else {
+            const rec = Core.ReviewHelpers.classifyPlyWithEvalData({
+              ply,
+              uci: ucisToReview[ply - 1],
+              fenBefore: built.fens[ply - 1],
+              fenAfter: built.fens[ply],
+              legalBefore,
+              legalAfter,
+              prevRec: ply >= 2 ? plies[ply - 2] : null,
+              san: built.sans[ply - 1],
+              d0: ev0 ? ev0.d0 : null,
+              d1: ev1 ? ev1.d0 : null,
+              secondWhiteCp: ev0 ? ev0.secondWhiteCp : null,
+              backendLabel: (ev0 && ev0.backendLabel) || srcLabel,
+            });
+            if (rec) {
+              plies[ply - 1] = rec;
+              lastBackend = rec.source || lastBackend;
+            }
+          }
+        }
+        setReviewPlies([...plies]);
+        setReviewProgress(`Evaluated ${ply} / ${total} (${lastBackend})...`);
+      }
+      setReviewing(false);
+      setReviewProgress(
+        missingCloud > 0
+          ? `Review complete (${total - missingCloud}/${total} Stockfish verified; ${missingCloud} unavailable)`
+          : `Review complete (${total} plies • ${lastBackend})`
+      );
+      appendLog('REVIEW', `Reviewed ${total} plies via ${lastBackend}.`);
+      return;
+    }
+
+    setReviewProgress(`Reviewing ${total} plies with LOCAL C7 (FEN-cached)...`);
 
     const evalPosCached = (fenIdx: number) => {
       const targetFen = built.fens[fenIdx];
@@ -669,7 +874,7 @@ export default function App() {
       if (reviewCancelRef.current) return;
       if (idx > total) {
         setReviewing(false);
-        setReviewProgress(`Review complete (${total} plies • Claude 6.0 Local)`);
+        setReviewProgress(`Review complete (${total} plies • Claude 7.0 Local)`);
         appendLog('REVIEW', `Reviewed ${total} plies with FEN deduplication.`);
         return;
       }
@@ -691,7 +896,7 @@ export default function App() {
           d0: ev0 ? ev0.primary : null,
           d1: ev1 ? ev1.primary : null,
           secondWhiteCp: ev0 ? ev0.secondWhiteCp : null,
-          backendLabel: 'Claude 6.0 Local',
+          backendLabel: 'Claude 7.0 Local',
         });
         plies[ply - 1] = rec;
       }
@@ -714,9 +919,18 @@ export default function App() {
   const isCommittedMatch = committedFen === fen && candidates.length > 0;
   const activeCand = isCommittedMatch ? (candidates[previewIndex] || candidates[0]) : undefined;
   const whiteScore = activeCand ? activeCand.score : 0;
-  const clampedScore = Math.max(-1100, Math.min(1100, whiteScore));
+  const hasStockfishBar = stockfishBar.fen === fen && typeof stockfishBar.whiteCp === 'number' && !stockfishBar.unavailable;
+  const barWhiteScore = hasStockfishBar ? (stockfishBar.whiteCp as number) : whiteScore;
+  const barSourceBadge = stockfishBar.fen === fen && stockfishBar.pending
+    ? 'SF SYNC...'
+    : hasStockfishBar
+    ? (/lichess/i.test(stockfishBar.sourceLabel) ? 'LICHESS SF' : 'STOCKFISH')
+    : stockfishBar.fen === fen && stockfishBar.unavailable
+    ? 'SF OFFLINE'
+    : 'STOCKFISH';
+  const clampedScore = Math.max(-1100, Math.min(1100, barWhiteScore));
   const evalRatio = Math.max(0.05, Math.min(0.95, 0.5 + clampedScore / 2200));
-  const whiteWinPct = Core ? Math.round(Core.ReviewHelpers.winPct(whiteScore)) : 50;
+  const whiteWinPct = Core ? Math.round(Core.ReviewHelpers.winPct(barWhiteScore)) : 50;
 
   const activeReviewRec = activeTab === 'Review' && reviewViewPly >= 1 ? reviewPlies[reviewViewPly - 1] : null;
   const activeReviewMoveUci = activeTab === 'Review' && reviewViewPly >= 1 ? reviewMoves[reviewViewPly - 1] : null;
@@ -793,17 +1007,17 @@ export default function App() {
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight leading-none">
-                  Claude <span className="text-[#D97757]">6</span>
+                  Claude <span className="text-[#D97757]">7</span>
                 </h1>
                 <span className="px-2 py-0.5 rounded-md bg-[#26304C] border border-[#7AA2F7]/40 text-[10px] font-extrabold tracking-wider text-[#7AA2F7]">
-                  GEMINI EDITION
+                  SPEED &amp; STRENGTH
                 </span>
                 <span className="hidden md:inline-flex px-2 py-0.5 rounded-md bg-[#1C4838] border border-[#4AC688]/40 text-[10px] font-extrabold tracking-wider text-[#4AC688]">
-                  100% FREE &amp; LOCAL MV3
+                  STOCKFISH LIVE EVAL
                 </span>
               </div>
               <p className="text-xs text-[#A8A199] mt-0.5">
-                Native Chess.com &amp; Lichess Extension • 13 Grandmaster Styles • Threat Scanner • FairPlay • Review
+                Native Chess.com &amp; Lichess Extension • +200–300 Elo Tiers • Smart Premoves • Stockfish Live Review
               </p>
             </div>
           </div>
@@ -1096,6 +1310,7 @@ export default function App() {
             {/* Synchronized Premove Target Ring & Pill (shown while queued on opponent turn; cleared immediately on execution) */}
             {activeTab !== 'Review' && premove && boardState && boardState.turn !== selectedSide && (!premove.originFen || premove.originFen === fen) && (() => {
               const pos = sqToCoords(premove.toSq, flipped);
+              const catShort = premove.category ? PREMOVE_CAT_SHORT[premove.category] : null;
               return (
                 <>
                   <div
@@ -1106,7 +1321,7 @@ export default function App() {
                     style={{ left: `${(pos.col + 0.5) * 12.5}%`, top: `${Math.max(4, pos.row * 12.5 - 1)}%` }}
                     className="absolute -translate-x-1/2 -translate-y-1/2 px-2 py-0.5 rounded-full bg-[#EC4038] text-[10px] font-black text-white shadow-lg pointer-events-none z-20 whitespace-nowrap"
                   >
-                    PREMOVE
+                    {catShort ? `PREMOVE • ${catShort}` : 'PREMOVE'}
                   </div>
                 </>
               );
@@ -1198,11 +1413,14 @@ export default function App() {
               setMoveHistory([]);
               setSanHistory([]);
               setLastMove(null);
+              setLiveRec(null);
+              setLiveReviewStatus(null);
               premoveRef.current = null;
               setPremove(null);
               const turn = (fenInput.split(' ')[1] || 'w') === 'b' ? 'black' : 'white';
               setSelectedSide(turn);
               runAnalysis(fenInput, turn);
+              void syncLiveStockfishBar(fenInput);
             }}
             className="max-w-[580px] w-full mx-auto flex gap-2"
           >
@@ -1222,14 +1440,14 @@ export default function App() {
           </form>
         </section>
 
-        {/* Right Column: Authentic 520px Claude 6 Gemini Edition Cockpit HUD */}
+        {/* Right Column: Authentic 520px Claude 7 Speed & Strength Cockpit HUD */}
         <aside className="w-full max-w-[520px] mx-auto bg-[#0E1016]/95 border border-[#6E8CD7]/55 rounded-[18px] shadow-[0_24px_64px_rgba(0,0,0,0.68)] overflow-hidden">
           {/* HUD Gradient Header */}
           <div className="h-16 px-4 pt-2 pb-1.5 bg-gradient-to-r from-[#242A44] via-[#1A1A24] to-[#12141C] border-b border-[#7AA2F7]/35">
             <div className="flex items-center justify-between">
               <div className="text-[21px] font-extrabold tracking-tight leading-none">
-                Claude <span className="text-[#D97757]">6</span>{' '}
-                <span className="text-[11px] text-[#7AA2F7] font-extrabold tracking-wider">GEMINI EDITION</span>
+                Claude <span className="text-[#D97757]">7</span>{' '}
+                <span className="text-[11px] text-[#7AA2F7] font-extrabold tracking-wider">SPEED &amp; STRENGTH</span>
               </div>
               <span className="px-2 py-0.5 rounded-md bg-[#1C4838] text-[#4AC688] text-[10px] font-extrabold tracking-wider border border-[#4AC688]/30">
                 SANDBOX LIVE
@@ -1327,15 +1545,28 @@ export default function App() {
                   Opening: {analysisInfo.opening || openingName}
                 </div>
 
-                {/* Position Evaluation Bar */}
+                {/* Stockfish Live Evaluation Bar */}
                 <div className="bg-[#1D1B22] border border-[#717CA4]/24 rounded-[13px] px-3 py-2">
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-[10px] font-extrabold text-[#A8A199] tracking-wider">POSITION EVALUATION</span>
+                  <div className="flex items-center justify-between mb-1.5 gap-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[10px] font-extrabold text-[#A8A199] tracking-wider">LIVE EVAL BAR</span>
+                      <span
+                        className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded border ${
+                          hasStockfishBar
+                            ? 'bg-[#1C4838] text-[#4AC688] border-[#4AC688]/35'
+                            : stockfishBar.fen === fen && stockfishBar.unavailable
+                            ? 'bg-[#3B262C] text-[#F0B84C] border-[#F0B84C]/35'
+                            : 'bg-[#26304C] text-[#7AA2F7] border-[#7AA2F7]/35'
+                        }`}
+                      >
+                        {barSourceBadge}
+                      </span>
+                    </div>
                     <span className="text-[10px] font-extrabold text-[#7AA2F7] tabular-nums">
                       W {whiteWinPct}% | B {100 - whiteWinPct}%
                     </span>
                     <span className="text-[11px] font-extrabold tabular-nums">
-                      {Core ? Core.formatScore(whiteScore) : 'EQUAL'}
+                      {Core ? Core.formatScore(barWhiteScore) : 'EQUAL'}
                     </span>
                   </div>
                   <div className="relative h-4 bg-[#1D1F27] rounded-lg overflow-hidden">
@@ -1420,7 +1651,7 @@ export default function App() {
                   );
                 })}
 
-                {/* Live Review Strip */}
+                {/* Live Review Strip (Stockfish Only) */}
                 <div className="h-8 bg-[#161A24] rounded-[11px] border border-[#717CA4]/24 px-2 flex items-center gap-2">
                   <span
                     className="min-w-[58px] h-5 px-1.5 rounded-md text-[10px] font-extrabold text-white flex items-center justify-center"
@@ -1436,14 +1667,14 @@ export default function App() {
                       ? 'OFF'
                       : liveRec && Core
                       ? Core.CLS_STYLES[liveRec.cls]?.sym || 'LIVE'
-                      : 'LIVE'}
+                      : 'SF LIVE'}
                   </span>
                   <span className="text-[11px] font-semibold truncate">
                     {!liveReviewEnabled
                       ? 'Live Review is paused.'
                       : liveRec && Core
-                      ? `${liveRec.san} • ${Core.CLS_STYLES[liveRec.cls]?.label || liveRec.cls} (${Core.ReviewHelpers.formatWhiteEval(liveRec.evalAfter)})`
-                      : 'Live Review: play a move on the board to grade it live.'}
+                      ? `${liveRec.san} • ${Core.CLS_STYLES[liveRec.cls]?.label || liveRec.cls} (${Core.ReviewHelpers.formatWhiteEval(liveRec.evalAfter)}) [${liveRec.source}]`
+                      : liveReviewStatus || 'Live Review (Stockfish only): play a move to grade it live.'}
                   </span>
                 </div>
 
@@ -1755,17 +1986,7 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={() => setPonderEnabled((v) => {
-                      const next = !v;
-                      if (!next) {
-                        setPremoveEnabled(false);
-                        if (premoveRef.current && !premoveRef.current.manual) {
-                          premoveRef.current = null;
-                          setPremove(null);
-                        }
-                      }
-                      return next;
-                    })}
+                    onClick={() => setPonderEnabled((v) => !v)}
                     className={`h-9 rounded-[10px] border border-white/12 text-[11.5px] font-extrabold cursor-pointer ${
                       ponderEnabled ? 'bg-[#4AC688]' : 'bg-[#26232C]'
                     }`}
@@ -1776,7 +1997,6 @@ export default function App() {
                     type="button"
                     onClick={() => setPremoveEnabled((v) => {
                       const next = !v;
-                      if (next && !ponderEnabled) setPonderEnabled(true);
                       if (!next && premoveRef.current && !premoveRef.current.manual) {
                         premoveRef.current = null;
                         setPremove(null);
@@ -1861,9 +2081,9 @@ export default function App() {
                 </div>
 
                 <div className="bg-[#1D1B22] border border-[#717CA4]/24 rounded-[13px] px-3 py-2 text-[11px] text-[#A8A199] leading-relaxed">
-                  CLAUDE 6 ENGINE • ProbCut + History Leaf Pruning + 32K Incremental Pawn Hash<br />
-                  STYLE • 13 styles (Normal + Alien, Tal, Kasparov, Fischer, Morphy, Karpov, Petrosian, Capablanca, Carlsen)<br />
-                  BOOK • 212 named opening lines + 46 curated repertoire &amp; gambit lines
+                  CLAUDE 7 ENGINE • ProbCut + King-Zone Sac Extension + +200–300 Elo Tiers<br />
+                  PREMOVE &amp; LIVE • Smart Categorized Premoves + Strictly Stockfish Live Review<br />
+                  BOOK • 221 named opening lines incl. Witty Alien Gambit (7.Bc4+ / 8.Qd3+) &amp; Martian
                 </div>
               </>
             )}
@@ -1896,7 +2116,7 @@ export default function App() {
             <div className="px-5 py-4 bg-gradient-to-r from-[#242A44] to-[#12141C] border-b border-white/10 flex items-center justify-between">
               <div className="flex items-center gap-2 font-extrabold text-base">
                 <ShieldCheck className="w-5 h-5 text-[#4AC688]" />
-                Install Claude 5 in Chrome / Edge / Brave
+                Install Claude 7 in Chrome / Edge / Brave
               </div>
               <button
                 type="button"

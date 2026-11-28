@@ -1,4 +1,4 @@
-// Claude 6 Gemini Edition — Dark-Glass Cockpit HUD (Shadow DOM)
+// Claude 7 — Dark-Glass Cockpit HUD (Shadow DOM)
 // Faithful recreation of the Claude5_RoChess GUI for Chess.com & Lichess
 (function (root) {
   "use strict";
@@ -105,8 +105,13 @@
       .ctrl-row { display: grid; grid-template-columns: 22% 28% 28% 22%; gap: 5px; width: 100%; }
       .opening-line { font-size: 12px; color: #A8A199; font-weight: 600; padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-      .eval-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; }
+      .eval-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; gap: 6px; }
+      .eval-title-wrap { display: flex; align-items: center; gap: 5px; min-width: 0; }
       .eval-title { font-size: 10px; font-weight: 800; color: #A8A199; letter-spacing: 0.04em; }
+      .eval-src-badge {
+        font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 5px;
+        background: #223E68; color: #7AA2F7; border: 1px solid rgba(122,162,247,0.35);
+      }
       .win-pct { font-size: 10px; font-weight: 800; color: #7AA2F7; font-variant-numeric: tabular-nums; }
       .eval-val { font-size: 11px; font-weight: 800; color: #F6F3EE; font-variant-numeric: tabular-nums; }
       .eval-bar { position: relative; height: 16px; background: #1D1F27; border-radius: 8px; overflow: hidden; }
@@ -252,7 +257,7 @@
 
     // Floating ♞ Launcher
     const launcher = createEl("button", "launcher", "♞");
-    launcher.title = "Open Claude 6 Cockpit (Hotkey: H)";
+    launcher.title = "Open Claude 7 Cockpit (Hotkey: H)";
     launcher.addEventListener("click", () => setVisible(true));
     shadow.appendChild(launcher);
 
@@ -264,7 +269,7 @@
     const header = createEl("div", "header");
     const titleRow = createEl("div", "title-row");
     const title = createEl("div", "title");
-    title.innerHTML = 'Claude <span class="coral">6</span> <span class="sub">GEMINI EDITION</span>';
+    title.innerHTML = 'Claude <span class="coral">7</span> <span class="sub">SPEED &amp; STRENGTH</span>';
     const winBtns = createEl("div", "win-btns");
     const minBtn = createEl("button", "win-btn", "—");
     const closeBtn = createEl("button", "win-btn close", "×");
@@ -338,10 +343,13 @@
 
     const evalPanel = createEl("div", "panel");
     const evalHead = createEl("div", "eval-head");
-    const evalTitle = createEl("span", "eval-title", "POSITION EVALUATION");
+    const evalTitleWrap = createEl("div", "eval-title-wrap");
+    const evalTitle = createEl("span", "eval-title", "LIVE EVAL BAR");
+    const evalSrcBadge = createEl("span", "eval-src-badge", "STOCKFISH");
+    evalTitleWrap.append(evalTitle, evalSrcBadge);
     const winPctLbl = createEl("span", "win-pct", "W 50% | B 50%");
     const evalText = createEl("span", "eval-val", "EQUAL");
-    evalHead.append(evalTitle, winPctLbl, evalText);
+    evalHead.append(evalTitleWrap, winPctLbl, evalText);
     const evalBar = createEl("div", "eval-bar");
     const evalFill = createEl("div", "eval-fill");
     evalFill.style.width = "50%";
@@ -487,7 +495,7 @@
     const setResetWinBtn = mkSBtn("RESET WINDOW");
     const setBestOnlyBtn = mkSBtn("BEST MOVE ONLY: OFF");
     const setPonderBtn = mkSBtn("PONDER: OFF");
-    const setPremoveBtn = mkSBtn("PREMOVE: needs Ponder");
+    const setPremoveBtn = mkSBtn("PREMOVE: OFF");
     const setNewGameBtn = mkSBtn("NEW GAME (CLEAR MEMORY)");
     const setCopyLogBtn = mkSBtn("COPY GAME LOG");
     const setClearLogBtn = mkSBtn("CLEAR GAME LOG");
@@ -508,12 +516,11 @@
 
     const modeInfoPanel = createEl("div", "panel mode-info");
     modeInfoPanel.innerHTML =
-      "CLAUDE 6 ENGINE • ProbCut + History Leaf Pruning + 32K Incremental Pawn Hash + Precomputed Tables<br>" +
-      "INSTANT / BLITZ / DEEP • high-NPS iterative deepening with Grandmaster depth<br>" +
-      "STYLE • 13 styles (Normal + all styles can play gambits when enabled)<br>" +
-      "FAIR PLAY • advisory-only natural think pacing + bounded candidate variance (Off = max strength)<br>" +
-      "LIVE &amp; POST-GAME REVIEW • Auto (SF/Lichess), Stockfish, Lichess Cloud, or Local C6 + Great (!) &amp; Brilliant (!!) anims<br>" +
-      "BOOK • 212 named opening lines incl. Alien, Martian, Danish, Halloween &amp; Englund gambits";
+      "CLAUDE 7 ENGINE • King-Sac Search Extension + Fixed History + Rapid Instant (~200ms)<br>" +
+      "INSTANT / BLITZ / DEEP • high-NPS iterative deepening with +200-300 Elo calibrated tiers<br>" +
+      "PREMOVE • classifies Forced Mate, Recaptures, Forced Responses &amp; Safe Opening Lines<br>" +
+      "LIVE BAR &amp; REVIEW • strictly Stockfish / Lichess Cloud verified (zero local fallback for Live Review)<br>" +
+      "BOOK • 221 named opening lines incl. Witty Alien Gambit (7.Bc4+ / 8.Qd3+), Martian &amp; Danish gambits";
 
     settingsPage.append(setTitle, setPanel, modeInfoPanel);
     content.appendChild(settingsPage);
@@ -568,7 +575,7 @@
     els = {
       hub, launcher, fpPill, livePill, engPill, tabBtns,
       pages: { Analyze: analyzePage, Threats: threatsPage, Review: reviewPage, Settings: settingsPage },
-      aiBtn, sideBtn, modeBtn, autoBtn, openingLbl, winPctLbl, evalText, evalFill, evalMarker,
+      aiBtn, sideBtn, modeBtn, autoBtn, openingLbl, evalSrcBadge, winPctLbl, evalText, evalFill, evalMarker,
       bestBadge, bestBadgeTxt, bestMoveTxt, bestSanTxt, expectedReplyTxt, moveRows, liveBadge, liveInfo, analyzeBtn,
       checkStatusLbl, hangBody, atkBody, capBody, tgtBody,
       revStartBtn, revSrcBtn, revLiveBtn, revStatusLbl, revAccLbl, revCountsLbl,
@@ -616,6 +623,8 @@
     statusColor: "#A8A199",
     opening: "waiting for Chess.com / Lichess board",
     evalWhiteScore: 0,
+    evalSource: "STOCKFISH",
+    stockfishEval: { fen: "", whiteCp: null, sourceLabel: "STOCKFISH", pending: false, unavailable: false },
     calculating: false,
     calcDepth: 0,
     keepCommitted: false,
@@ -647,11 +656,18 @@
     els.footerStatus.style.color = color;
   }
 
-  function setEvalBar(whiteScore) {
+  function setEvalBar(whiteScore, sourceTag) {
     uiSnapshot.evalWhiteScore = Number(whiteScore) || 0;
+    if (sourceTag) uiSnapshot.evalSource = sourceTag;
     if (!els.evalFill) return;
+    if (els.evalSrcBadge && sourceTag) {
+      els.evalSrcBadge.textContent = sourceTag;
+      const isSf = /stockfish|lichess|sf/i.test(sourceTag);
+      els.evalSrcBadge.style.background = isSf ? "#1C4838" : "#26304C";
+      els.evalSrcBadge.style.color = isSf ? "#4AC688" : "#7AA2F7";
+    }
     const clampedScore = Math.max(-1100, Math.min(1100, Number(whiteScore) || 0));
-    const sig = `${clampedScore}`;
+    const sig = `${clampedScore}|${sourceTag || ""}`;
     if (sig === lastEvalSig) return;
     lastEvalSig = sig;
 
@@ -663,6 +679,22 @@
       els.evalText.textContent = root.ClaudeCore.formatScore(whiteScore);
       const wPct = Math.round(root.ClaudeCore.ReviewHelpers.winPct(whiteScore));
       els.winPctLbl.textContent = `W ${wPct}% | B ${100 - wPct}%`;
+    }
+  }
+
+  function setStockfishEval(payload = {}) {
+    uiSnapshot.stockfishEval = Object.assign({}, uiSnapshot.stockfishEval, payload);
+    if (payload && typeof payload.whiteCp === "number") {
+      const label = payload.sourceLabel && /lichess/i.test(payload.sourceLabel) ? "LICHESS SF" : "STOCKFISH";
+      setEvalBar(payload.whiteCp, label);
+    } else if (payload && payload.pending && els.evalSrcBadge) {
+      els.evalSrcBadge.textContent = "SF SYNC...";
+      els.evalSrcBadge.style.background = "#26304C";
+      els.evalSrcBadge.style.color = "#7AA2F7";
+    } else if (payload && payload.unavailable && els.evalSrcBadge) {
+      els.evalSrcBadge.textContent = "SF OFFLINE";
+      els.evalSrcBadge.style.background = "#3B262C";
+      els.evalSrcBadge.style.color = "#F0B84C";
     }
   }
 
@@ -711,10 +743,10 @@
     els.setPonderBtn.textContent = cfg.ponderEnabled ? "PONDER: ON" : "PONDER: OFF";
     els.setPonderBtn.style.background = cfg.ponderEnabled ? "#4AC688" : "#26232C";
 
-    const premoveOn = cfg.premoveEnabled && cfg.ponderEnabled;
-    els.setPremoveBtn.textContent = !cfg.ponderEnabled ? "PREMOVE: needs Ponder" : (premoveOn ? "PREMOVE: ON" : "PREMOVE: OFF");
+    const premoveOn = !!cfg.premoveEnabled;
+    els.setPremoveBtn.textContent = premoveOn ? "PREMOVE: ON" : "PREMOVE: OFF";
     els.setPremoveBtn.style.background = premoveOn ? "#EC4038" : "#26232C";
-    els.setPremoveBtn.style.opacity = cfg.ponderEnabled ? "1" : "0.55";
+    els.setPremoveBtn.style.opacity = "1";
 
     els.setFairPlayBtn.textContent = "FAIR PLAY: " + String(cfg.fairPlay).toUpperCase();
     els.setFairPlayBtn.style.background = cfg.fairPlay === "Off" ? "#26232C" : (cfg.fairPlay === "Balanced" ? "#7AA2F7" : "#F0B84C");
@@ -829,7 +861,11 @@
       els.bestMoveTxt.textContent = "-- → --";
       els.bestSanTxt.textContent = "--";
       els.expectedReplyTxt.textContent = "Expected reply: --";
-      setEvalBar(0);
+      if (uiSnapshot.stockfishEval && typeof uiSnapshot.stockfishEval.whiteCp === "number") {
+        setEvalBar(uiSnapshot.stockfishEval.whiteCp, uiSnapshot.stockfishEval.sourceLabel && /lichess/i.test(uiSnapshot.stockfishEval.sourceLabel) ? "LICHESS SF" : "STOCKFISH");
+      } else {
+        setEvalBar(0, "STOCKFISH");
+      }
       return;
     }
 
@@ -855,7 +891,11 @@
     els.expectedReplyTxt.textContent = best.replyDisplay
       ? `Expected reply: ${best.replyDisplay}  (${best.replySan || best.replyUci})`
       : (isCalc ? "Expected reply: still calculating" : "Expected reply: not reached at this depth");
-    setEvalBar(best.score);
+    if (uiSnapshot.stockfishEval && typeof uiSnapshot.stockfishEval.whiteCp === "number" && !uiSnapshot.stockfishEval.unavailable) {
+      setEvalBar(uiSnapshot.stockfishEval.whiteCp, uiSnapshot.stockfishEval.sourceLabel && /lichess/i.test(uiSnapshot.stockfishEval.sourceLabel) ? "LICHESS SF" : "STOCKFISH");
+    } else {
+      setEvalBar(best.score, "CLAUDE 7");
+    }
   }
 
   function updateThreats(report, selectedSide) {
@@ -1003,6 +1043,7 @@
     setVisible,
     setStatus,
     setEvalBar,
+    setStockfishEval,
     syncSettingsUI,
     setCalculatingState,
     updateCandidates,
