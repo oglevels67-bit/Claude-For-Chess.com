@@ -54,11 +54,48 @@
           }
         }
       }
+      // Geometric rank-Y fallback from DOM piece positions (handles rematch/re-mounted boards)
+      const pieces = boardEl.querySelectorAll(".piece");
+      let lowRank = 9, highRank = 0;
+      let lowEl = null, highEl = null;
+      for (const p of pieces) {
+        for (const cls of p.classList) {
+          const m = cls.match(/^square-([1-8])([1-8])$/);
+          if (m) {
+            const rk = parseInt(m[2], 10);
+            if (rk < lowRank) { lowRank = rk; lowEl = p; }
+            if (rk > highRank) { highRank = rk; highEl = p; }
+            break;
+          }
+        }
+      }
+      if (lowEl && highEl && lowRank < highRank) {
+        const yLow = lowEl.getBoundingClientRect().top;
+        const yHigh = highEl.getBoundingClientRect().top;
+        if (yLow > 0 && yHigh > 0 && Math.abs(yLow - yHigh) > 8) {
+          return yLow < yHigh;
+        }
+      }
       return false;
     }
     if (site === "lichess.org") {
       const wrap = boardEl.closest(".cg-wrap");
-      return !!(wrap && wrap.classList.contains("orientation-black"));
+      if (wrap) {
+        if (wrap.classList.contains("orientation-black")) return true;
+        if (wrap.classList.contains("orientation-white")) return false;
+      }
+      // Geometric fallback comparing White vs Black starting piece Y coords on early boards
+      const whites = boardEl.querySelectorAll("piece.white");
+      const blacks = boardEl.querySelectorAll("piece.black");
+      if (whites.length >= 10 && blacks.length >= 10) {
+        let wSum = 0, wCnt = 0, bSum = 0, bCnt = 0;
+        for (const el of whites) { wSum += el.getBoundingClientRect().top; wCnt++; }
+        for (const el of blacks) { bSum += el.getBoundingClientRect().top; bCnt++; }
+        if (wCnt > 0 && bCnt > 0 && Math.abs((wSum / wCnt) - (bSum / bCnt)) > 20) {
+          return (wSum / wCnt) < (bSum / bCnt);
+        }
+      }
+      return false;
     }
     return false;
   }
@@ -221,6 +258,10 @@
   }
 
   let replayCache = { key: "", startFen: STD_START_FEN, ucis: [], sans: [], endFen: STD_START_FEN, ok: false };
+
+  function resetReplayCache() {
+    replayCache = { key: "", startFen: STD_START_FEN, ucis: [], sans: [], endFen: STD_START_FEN, ok: false };
+  }
 
   function replayMovesFromStart(sans) {
     const C1 = root.Claude1;
@@ -687,6 +728,7 @@
     getSnapshot,
     getHealth,
     hasNativePremove,
+    resetReplayCache,
     executeMove,
     squareCenterClient,
   };

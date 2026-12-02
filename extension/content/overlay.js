@@ -15,10 +15,15 @@
   let hostEl = null;
   let shadowRoot = null;
   let layerEl = null;
+  let evalBarEl = null;
+  let evalFillEl = null;
+  let evalValEl = null;
+  let evalSrcEl = null;
   let animToken = 0;
   let animTimers = [];
   let lastVisualSig = "";
   let lastRectSig = "";
+  let lastEvalBarSig = "";
   let animUntilMs = 0;
 
   function ensureHost() {
@@ -67,12 +72,50 @@
         position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
         color: #fff; font-weight: 900; opacity: 0; transition: opacity 180ms ease-in;
       }
+      #eval-bar-strip {
+        position: fixed; width: 24px; border-radius: 7px; overflow: hidden; display: none;
+        background: #1B1D24; border: 1px solid rgba(255,255,255,0.16);
+        box-shadow: 0 6px 20px rgba(0,0,0,0.45); pointer-events: none; z-index: 2147483641;
+      }
+      #eval-bar-fill {
+        position: absolute; left: 0; right: 0; background: #F0EFEA;
+        transition: height 240ms ease-out;
+      }
+      #eval-bar-mid {
+        position: absolute; left: 0; right: 0; top: 50%; height: 1px;
+        background: rgba(122, 162, 247, 0.55); transform: translateY(-50%); z-index: 3;
+      }
+      #eval-bar-val {
+        position: absolute; left: 0; right: 0; text-align: center;
+        font-size: 9px; font-weight: 900; letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
+        z-index: 4; padding: 0 1px; line-height: 1.1; pointer-events: none;
+      }
+      #eval-bar-src {
+        position: absolute; left: 0; right: 0; text-align: center;
+        font-size: 7px; font-weight: 800; letter-spacing: 0.04em; opacity: 0.72; z-index: 4;
+        pointer-events: none;
+      }
     `;
     shadowRoot.appendChild(style);
 
     layerEl = document.createElement("div");
     layerEl.id = "board-layer";
     shadowRoot.appendChild(layerEl);
+
+    evalBarEl = document.createElement("div");
+    evalBarEl.id = "eval-bar-strip";
+    evalFillEl = document.createElement("div");
+    evalFillEl.id = "eval-bar-fill";
+    const midEl = document.createElement("div");
+    midEl.id = "eval-bar-mid";
+    evalValEl = document.createElement("div");
+    evalValEl.id = "eval-bar-val";
+    evalValEl.textContent = "0.0";
+    evalSrcEl = document.createElement("div");
+    evalSrcEl.id = "eval-bar-src";
+    evalSrcEl.textContent = "SF";
+    evalBarEl.append(evalFillEl, midEl, evalValEl, evalSrcEl);
+    shadowRoot.appendChild(evalBarEl);
 
     document.documentElement.appendChild(hostEl);
     return shadowRoot;
@@ -84,14 +127,21 @@
     animTimers = [];
   }
 
+  function clearEvalBar() {
+    lastEvalBarSig = "";
+    if (evalBarEl) evalBarEl.style.display = "none";
+  }
+
   function clear() {
     clearAnimTimers();
     lastVisualSig = "";
     lastRectSig = "";
     animUntilMs = 0;
-    if (!layerEl) return;
-    if (layerEl.childNodes.length > 0) layerEl.innerHTML = "";
-    layerEl.style.display = "none";
+    if (layerEl) {
+      if (layerEl.childNodes.length > 0) layerEl.innerHTML = "";
+      layerEl.style.display = "none";
+    }
+    clearEvalBar();
   }
 
   function sqMetrics(rect, sq, flipped) {
@@ -295,7 +345,7 @@
   function buildLiveSignature({ rect, flipped, candidates, previewIndex, highlightsEnabled, arrowEnabled, multiArrowEnabled, bestMoveOnly, premove, openingTag, liveRec }) {
     const cList = (candidates || []).map((c) => (c && c.uci ? `${c.fromSq}-${c.toSq}` : "")).join(",");
     const pStr = premove && premove.uci ? `${premove.fromSq}-${premove.toSq}:${premove.category || ""}` : "";
-    const oStr = openingTag && openingTag.uci ? `${openingTag.uci}:${openingTag.text}:${!!openingTag.warm}` : "";
+    const oStr = openingTag && openingTag.text ? `${openingTag.uci || ""}:${openingTag.text}:${!!openingTag.warm}` : "";
     const lStr = liveRec && liveRec.uci ? `${liveRec.uci}:${liveRec.cls}:${liveRec.ply || 0}` : "";
     return `LIVE|${Math.round(rect.width)}x${Math.round(rect.height)}|${!!flipped}|${cList}|${previewIndex || 0}|${!!highlightsEnabled}|${!!arrowEnabled}|${!!multiArrowEnabled}|${!!bestMoveOnly}|${pStr}|${oStr}|${lStr}`;
   }
@@ -402,7 +452,14 @@
         pill.style.background = THEME.premove;
         pill.style.color = "#fff";
         pill.style.zIndex = "35";
-        const catMap = { FORCED_MATE: "MATE", RECAPTURE: "RECAP", FORCED_RESPONSE: "FORCED", OPENING_BOOK: "BOOK" };
+        const catMap = {
+          FORCED_MATE: "MATE",
+          RECAPTURE: "RECAP",
+          CAPTURE: "CAP",
+          DEVELOPMENT: "DEV",
+          STRATEGIC: "STRAT",
+          OPENING_BOOK: "BOOK",
+        };
         const catShort = premove.category && catMap[premove.category] ? catMap[premove.category] : "";
         pill.textContent = catShort ? `PREMOVE • ${catShort}` : "PREMOVE";
         layerEl.appendChild(pill);
@@ -415,21 +472,106 @@
       layerEl.appendChild(svg);
     }
 
-    // Floating opening / gambit tag
-    if (openingTag && openingTag.uci && openingTag.uci.length >= 4) {
-      const mStart = sqMetrics(rect, openingTag.uci.slice(0, 2), flipped);
+    // Floating opening / gambit tag (stays visible across both turns & post-book middlegame)
+    if (openingTag && openingTag.text) {
+      const mStart = (openingTag.uci && openingTag.uci.length >= 4)
+        ? sqMetrics(rect, openingTag.uci.slice(0, 2), flipped)
+        : null;
+      const pill = document.createElement("div");
+      pill.className = "floating-pill";
       if (mStart) {
-        const pill = document.createElement("div");
-        pill.className = "floating-pill";
-        pill.style.left = `${Math.max(54, Math.min(rect.width - 54, mStart.cx))}px`;
+        pill.style.left = `${Math.max(58, Math.min(rect.width - 58, mStart.cx))}px`;
         pill.style.top = `${Math.max(14, mStart.cy - mStart.sq * 0.56)}px`;
-        pill.style.background = openingTag.warm ? THEME.accent : THEME.accent2;
-        pill.style.color = "#100E12";
-        pill.style.zIndex = "40";
-        pill.textContent = openingTag.text;
-        layerEl.appendChild(pill);
+      } else {
+        pill.style.left = "10px";
+        pill.style.top = "10px";
+        pill.style.transform = "none";
       }
+      pill.style.background = openingTag.warm ? THEME.accent : THEME.accent2;
+      pill.style.color = "#100E12";
+      pill.style.zIndex = "40";
+      pill.textContent = openingTag.text;
+      layerEl.appendChild(pill);
     }
+  }
+
+  function formatCompactEval(whiteCp) {
+    if (typeof whiteCp !== "number" || Number.isNaN(whiteCp)) return "0.0";
+    if (Math.abs(whiteCp) >= 29000) {
+      const matePlies = Math.max(1, 32000 - Math.abs(whiteCp));
+      const mMoves = Math.max(1, Math.ceil(matePlies / 2));
+      return (whiteCp > 0 ? "+" : "-") + "M" + mMoves;
+    }
+    const pawns = whiteCp / 100;
+    if (Math.abs(pawns) < 0.05) return "0.0";
+    const absStr = Math.abs(pawns) >= 10 ? Math.round(Math.abs(pawns)).toString() : Math.abs(pawns).toFixed(1);
+    return (pawns > 0 ? "+" : "-") + absStr;
+  }
+
+  function renderEvalBar({ rect, flipped, whiteCp, visible = true, sourceLabel = "SF", pending = false, unavailable = false }) {
+    if (!visible || !rect || rect.width < 80 || rect.height < 80) {
+      clearEvalBar();
+      return;
+    }
+    ensureHost();
+    const cp = typeof whiteCp === "number" ? whiteCp : 0;
+    const barW = 24;
+    const gap = 8;
+    const barLeft = rect.left >= (barW + gap + 6)
+      ? Math.round(rect.left - barW - gap)
+      : Math.round(rect.left + rect.width + gap);
+    const barTop = Math.round(rect.top);
+    const barH = Math.round(rect.height);
+
+    const clamped = Math.max(-1100, Math.min(1100, cp));
+    let whiteRatio;
+    if (Math.abs(cp) >= 29000) {
+      whiteRatio = cp > 0 ? 0.98 : 0.02;
+    } else {
+      whiteRatio = Math.max(0.04, Math.min(0.96, 0.5 + clamped / 2200));
+    }
+
+    const sig = `${barLeft}:${barTop}:${barH}|${!!flipped}|${Math.round(whiteRatio * 1000)}|${cp}|${!!pending}|${!!unavailable}|${sourceLabel || ""}`;
+    if (sig === lastEvalBarSig) return;
+    lastEvalBarSig = sig;
+
+    evalBarEl.style.display = "block";
+    evalBarEl.style.left = `${barLeft}px`;
+    evalBarEl.style.top = `${barTop}px`;
+    evalBarEl.style.height = `${barH}px`;
+    evalBarEl.style.width = `${barW}px`;
+
+    const pct = (whiteRatio * 100).toFixed(1) + "%";
+    evalFillEl.style.height = pct;
+    if (flipped) {
+      evalFillEl.style.top = "0";
+      evalFillEl.style.bottom = "auto";
+    } else {
+      evalFillEl.style.bottom = "0";
+      evalFillEl.style.top = "auto";
+    }
+
+    const whiteAhead = cp >= 0;
+    const txt = pending && whiteCp == null ? "..." : (unavailable && whiteCp == null ? "—" : formatCompactEval(cp));
+    evalValEl.textContent = txt;
+
+    // Position score label on the advantaged side with contrasting ink
+    const whiteAtBottom = !flipped;
+    const putBottom = whiteAhead ? whiteAtBottom : !whiteAtBottom;
+    if (putBottom) {
+      evalValEl.style.bottom = "5px";
+      evalValEl.style.top = "auto";
+      evalSrcEl.style.top = "4px";
+      evalSrcEl.style.bottom = "auto";
+    } else {
+      evalValEl.style.top = "5px";
+      evalValEl.style.bottom = "auto";
+      evalSrcEl.style.bottom = "4px";
+      evalSrcEl.style.top = "auto";
+    }
+    evalValEl.style.color = whiteAhead ? "#15171E" : "#F5F2EC";
+    evalSrcEl.style.color = whiteAhead ? "#B9BDCB" : "#5B6070";
+    evalSrcEl.textContent = /lichess/i.test(sourceLabel || "") ? "LI" : "SF";
   }
 
   function renderReviewBoard({ rect, flipped, fen, fromSq, toSq, rec }) {
@@ -536,6 +678,8 @@
   root.ClaudeOverlay = {
     renderLive,
     renderReviewBoard,
+    renderEvalBar,
+    clearEvalBar,
     clear,
   };
 })(typeof globalThis !== "undefined" ? globalThis : self);

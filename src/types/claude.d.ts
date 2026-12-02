@@ -143,6 +143,20 @@ export interface ClaudeCoreAPI {
   fenToBoardState: (fen: string) => BoardState | null;
   normalizeCastlingUci?: (board: (BoardCellPiece | null)[][] | null, color: string | null, uci: string) => string;
   detectOpening: (board: (BoardCellPiece | null)[][], side: string, fen: string, ucis?: string[]) => string;
+  generateOpeningPlan?: (side: string, style?: string, seed?: number) => string;
+  detectOpeningInfo?: (
+    board: (BoardCellPiece | null)[][],
+    side: string,
+    fen: string,
+    ucis?: string[],
+    chosen?: FormattedCandidate | null,
+    info?: Record<string, unknown> | null
+  ) => {
+    name: string;
+    isGambit: boolean;
+    activeGambit: { uci: string; name: string } | null;
+    openingTag: { text: string; uci: string; warm: boolean; isGambit?: boolean } | null;
+  };
   scanThreats: (board: (BoardCellPiece | null)[][], side: string, meta?: BoardState | null) => ThreatReport;
   formatScore: (score: number) => string;
   formatScoreCompact: (score: number, side: string) => string;
@@ -157,9 +171,11 @@ export interface ClaudeCoreAPI {
       nps?: number;
       book?: boolean;
       opening?: string;
+      isGambit?: boolean;
+      openingPlan?: string;
       fairPlayHumanized?: boolean;
       fairPlayDelaySec?: number;
-      openingTag?: { text: string; uci: string; warm: boolean } | null;
+      openingTag?: { text: string; uci: string; warm: boolean; isGambit?: boolean } | null;
     };
     threats: ThreatReport;
     error?: string;

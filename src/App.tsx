@@ -100,7 +100,9 @@ function sqToCoords(sq: string, flipped: boolean) {
 const PREMOVE_CAT_SHORT: Record<string, string> = {
   FORCED_MATE: 'MATE',
   RECAPTURE: 'RECAP',
-  FORCED_RESPONSE: 'FORCED',
+  CAPTURE: 'CAP',
+  DEVELOPMENT: 'DEV',
+  STRATEGIC: 'STRAT',
   OPENING_BOOK: 'BOOK',
 };
 
@@ -188,6 +190,9 @@ export default function App() {
   const [selectedSide, setSelectedSide] = useState<'white' | 'black'>('white');
   const [engineMode, setEngineMode] = useState('Blitz');
   const [style, setStyle] = useState('Normal');
+  const [openingPlan, setOpeningPlan] = useState<string>(() =>
+    window.ClaudeCore?.generateOpeningPlan ? window.ClaudeCore.generateOpeningPlan('white', 'Normal') : 'alien'
+  );
   const [eloSkill, setEloSkill] = useState('Full');
   const [autoAnalyze, setAutoAnalyze] = useState(true);
   const [highlightsEnabled, setHighlightsEnabled] = useState(true);
@@ -213,7 +218,9 @@ export default function App() {
     nps?: number;
     book?: boolean;
     opening?: string;
-    openingTag?: { text: string; uci: string; warm: boolean } | null;
+    isGambit?: boolean;
+    openingPlan?: string;
+    openingTag?: { text: string; uci: string; warm: boolean; isGambit?: boolean } | null;
     fairPlayHumanized?: boolean;
   }>({});
   const [premove, setPremove] = useState<{
@@ -254,6 +261,10 @@ export default function App() {
   const reviewCancelRef = useRef(false);
   const evalCacheRef = useRef<Map<string, { primary: Record<string, unknown>; secondWhiteCp: number | null }>>(new Map());
   const stockfishCacheRef = useRef<Map<string, StockfishEvalPayload>>(new Map());
+  const inFlightStockfishRef = useRef<Map<string, Promise<StockfishEvalPayload | null>>>(new Map());
+  const liveReviewQueueRef = useRef<Array<{ fenBefore: string; fenAfter: string; uci: string; san: string; plyNum: number }>>([]);
+  const liveReviewActiveRef = useRef(0);
+  const liveReviewQueuedKeysRef = useRef<Set<string>>(new Set());
   const stockfishBarSerialRef = useRef(0);
   const premoveRef = useRef<{
     uci: string;
@@ -271,6 +282,8 @@ export default function App() {
   fenRef.current = fen;
   const moveHistoryRef = useRef(moveHistory);
   moveHistoryRef.current = moveHistory;
+  const openingPlanRef = useRef(openingPlan);
+  openingPlanRef.current = openingPlan;
 
   const appendLog = useCallback((tag: string, msg: string) => {
     const d = new Date();
@@ -306,11 +319,28 @@ export default function App() {
     return targets;
   }, [C1, fen, selectedSq, activeTab]);
 
-  const openingName = useMemo(() => {
-    if (!Core || !boardState) return 'Waiting for board';
+  const openingInfo = useMemo(() => {
+    if (!Core || !boardState) {
+      return {
+        name: 'Waiting for board',
+        isGambit: false,
+        openingTag: null as { text: string; uci: string; warm: boolean; isGambit?: boolean } | null,
+      };
+    }
     const seq = activeTab === 'Review' ? reviewMoves.slice(0, reviewViewPly) : moveHistory;
-    return Core.detectOpening(boardState.board, selectedSide, displayFen, seq);
-  }, [Core, boardState, selectedSide, displayFen, activeTab, reviewMoves, reviewViewPly, moveHistory]);
+    if (Core.detectOpeningInfo) {
+      return Core.detectOpeningInfo(
+        boardState.board,
+        selectedSide,
+        displayFen,
+        seq,
+        activeTab === 'Review' ? null : candidates[0] || null,
+        activeTab === 'Review' ? null : analysisInfo
+      );
+    }
+    const name = Core.detectOpening(boardState.board, selectedSide, displayFen, seq);
+    return { name, isGambit: /gambit|fried liver/i.test(name), openingTag: null };
+  }, [Core, boardState, selectedSide, displayFen, activeTab, reviewMoves, reviewViewPly, moveHistory, candidates, analysisInfo]);
 
   const threats: ThreatReport = useMemo(() => {
     if (!Core || !boardState) {
@@ -327,30 +357,48 @@ export default function App() {
     }, 450);
   }, []);
 
-  // Strictly Stockfish / Lichess Cloud ONLY — zero fallback to Claude Local engine
+  // Strictly Stockfish / Lichess Cloud ONLY — bounded LRU cache + promise deduplication
   const fetchStockfishOnly = useCallback(
     async (targetFen: string, sourcePref = reviewSource): Promise<StockfishEvalPayload | null> => {
       if (!Core || !targetFen) return null;
       const pref = sourcePref === 'Lichess' ? 'Lichess' : sourcePref === 'Stockfish' ? 'Stockfish' : 'Auto';
       const cacheKey = `${targetFen}|${pref}`;
       const hit = stockfishCacheRef.current.get(cacheKey);
-      if (hit) return hit;
+      if (hit) {
+        stockfishCacheRef.current.delete(cacheKey);
+        stockfishCacheRef.current.set(cacheKey, hit);
+        return hit;
+      }
+
+      const pending = inFlightStockfishRef.current.get(cacheKey);
+      if (pending) return pending;
 
       const apiToWhite = (d: Record<string, unknown>) => Core.ReviewHelpers.apiDataToWhiteScore(d);
-      let res: StockfishEvalPayload | null = null;
-      if (pref === 'Lichess') {
-        res = await fetchLichessCloudEval(targetFen, apiToWhite);
-      } else if (pref === 'Stockfish') {
-        res = await fetchStockfishOnlineEval(targetFen);
-      } else {
-        res = (await fetchLichessCloudEval(targetFen, apiToWhite)) || (await fetchStockfishOnlineEval(targetFen));
-      }
+      const reqPromise = (async () => {
+        try {
+          let res: StockfishEvalPayload | null = null;
+          if (pref === 'Lichess') {
+            res = await fetchLichessCloudEval(targetFen, apiToWhite);
+          } else if (pref === 'Stockfish') {
+            res = await fetchStockfishOnlineEval(targetFen);
+          } else {
+            res = (await fetchLichessCloudEval(targetFen, apiToWhite)) || (await fetchStockfishOnlineEval(targetFen));
+          }
+          if (res) {
+            if (stockfishCacheRef.current.size >= 800) {
+              const oldest = stockfishCacheRef.current.keys().next().value;
+              if (oldest) stockfishCacheRef.current.delete(oldest);
+            }
+            stockfishCacheRef.current.set(cacheKey, res);
+          }
+          return res;
+        } finally {
+          inFlightStockfishRef.current.delete(cacheKey);
+        }
+      })();
 
-      if (res) {
-        if (stockfishCacheRef.current.size > 400) stockfishCacheRef.current.clear();
-        stockfishCacheRef.current.set(cacheKey, res);
-      }
-      return res;
+      inFlightStockfishRef.current.set(cacheKey, reqPromise);
+      return reqPromise;
     },
     [Core, reviewSource]
   );
@@ -372,19 +420,20 @@ export default function App() {
     [Core, aiEnabled, fetchStockfishOnly]
   );
 
-  const runLiveReviewForMove = useCallback(
-    async (fenBefore: string, fenAfter: string, uci: string, san: string, plyNum: number) => {
+  const processSingleLiveReview = useCallback(
+    async (item: { fenBefore: string; fenAfter: string; uci: string; san: string; plyNum: number }) => {
+      const { fenBefore, fenAfter, uci, san, plyNum } = item;
       if (!Core || !C1 || !liveReviewEnabled) return;
       const legalBefore = (C1.legalMoves(fenBefore) || []).length;
       const legalAfter = (C1.legalMoves(fenAfter) || []).length;
-      setLiveRec(null);
       setLiveReviewStatus(`Stockfish evaluating ${san}...`);
 
-      const ev0 = legalBefore > 1 ? await fetchStockfishOnly(fenBefore) : null;
-      const ev1 = legalBefore > 1 && legalAfter > 0 ? await fetchStockfishOnly(fenAfter) : null;
+      const [ev0, ev1] = await Promise.all([
+        legalBefore > 1 ? fetchStockfishOnly(fenBefore) : Promise.resolve(null),
+        legalBefore > 1 && legalAfter > 0 ? fetchStockfishOnly(fenAfter) : Promise.resolve(null),
+      ]);
 
       if ((legalBefore > 1 && !ev0) || (legalBefore > 1 && legalAfter > 0 && !ev1)) {
-        setLiveRec(null);
         setLiveReviewStatus(`Live Review: Stockfish unavailable for ${san}`);
         appendLog('LIVE REVIEW', `Skipped ${san} — Stockfish/Lichess unavailable (no local fallback).`);
         return;
@@ -417,55 +466,99 @@ export default function App() {
     [Core, C1, liveReviewEnabled, fetchStockfishOnly, appendLog, triggerPillAnimation]
   );
 
+  const pumpLiveReviewQueue = useCallback(() => {
+    while (liveReviewActiveRef.current < 2 && liveReviewQueueRef.current.length > 0) {
+      const nextItem = liveReviewQueueRef.current.pop();
+      if (!nextItem) break;
+      const key = `${nextItem.plyNum}|${nextItem.uci}|${nextItem.fenAfter}`;
+      liveReviewActiveRef.current++;
+      void processSingleLiveReview(nextItem).finally(() => {
+        liveReviewActiveRef.current--;
+        liveReviewQueuedKeysRef.current.delete(key);
+        pumpLiveReviewQueue();
+      });
+    }
+  }, [processSingleLiveReview]);
+
+  const runLiveReviewForMove = useCallback(
+    (fenBefore: string, fenAfter: string, uci: string, san: string, plyNum: number) => {
+      if (!Core || !C1 || !liveReviewEnabled) return;
+      const key = `${plyNum}|${uci}|${fenAfter}`;
+      if (liveReviewQueuedKeysRef.current.has(key)) return;
+      liveReviewQueuedKeysRef.current.add(key);
+      if (liveReviewQueueRef.current.length >= 6) {
+        const dropped = liveReviewQueueRef.current.shift();
+        if (dropped) liveReviewQueuedKeysRef.current.delete(`${dropped.plyNum}|${dropped.uci}|${dropped.fenAfter}`);
+      }
+      liveReviewQueueRef.current.push({ fenBefore, fenAfter, uci, san, plyNum });
+      pumpLiveReviewQueue();
+    },
+    [Core, C1, liveReviewEnabled, pumpLiveReviewQueue]
+  );
+
   const runAnalysis = useCallback(
-    (targetFen = fen, side = selectedSide) => {
+    (targetFen = fen, side = selectedSide, planOverride?: string) => {
       if (!Core || !aiEnabled) return;
       const token = ++searchTokenRef.current;
       setSearching(true);
       setFooter(`Calculating ${engineMode} (${style})...`, '#7AA2F7');
 
       window.setTimeout(() => {
-        if (token !== searchTokenRef.current || fenRef.current !== targetFen) return;
-        const res = Core.analyzePosition({
-          fen: targetFen,
-          side,
-          mode: engineMode,
-          style,
-          eloSkill,
-          fairPlay,
-          allowGambitsAnyStyle,
-          bestMoveOnly,
-          requireMultiPV: multiArrowEnabled,
-          skipDiagnostics: true,
-          ply: moveHistoryRef.current.length,
-          ucis: moveHistoryRef.current,
-          timeLimitOverride: engineMode === 'Deep' ? 2.2 : engineMode === 'Blitz' ? 0.95 : 0.35,
-          useBook: true,
-          alienGambits: true,
-        });
-        if (token !== searchTokenRef.current || fenRef.current !== targetFen) return;
-        setSearching(false);
-
-        if (res.error) {
-          setFooter(res.error, '#E85A5A');
+        if (token !== searchTokenRef.current || fenRef.current !== targetFen) {
+          if (token === searchTokenRef.current) setSearching(false);
           return;
         }
-        setCommittedFen(targetFen);
-        setCandidates(res.candidates || []);
-        setPreviewIndex(0);
-        setAnalysisInfo(res.info || {});
-        const top = res.candidates[0];
-        if (top) {
-          const depthTxt = res.info.book ? 'Book' : `Depth ${res.info.depth || 0}`;
-          const npsTxt = res.info.nps ? ` • ${Math.round(res.info.nps / 1000)}k NPS` : '';
-          setFooter(`FINALIZED: ${top.san} (${top.display}) • ${depthTxt}${npsTxt}`, '#4AC688');
-          appendLog('FINALIZED', `${top.san} [${top.uci}] ${Core.formatScoreCompact(top.score, side)} (${depthTxt})`);
-        } else {
-          setFooter('No legal moves in position.', '#F0B84C');
+        try {
+          const res = Core.analyzePosition({
+            fen: targetFen,
+            side,
+            mode: engineMode,
+            style,
+            openingPlan: planOverride || openingPlanRef.current,
+            eloSkill,
+            fairPlay,
+            allowGambitsAnyStyle,
+            bestMoveOnly,
+            requireMultiPV: multiArrowEnabled,
+            skipDiagnostics: true,
+            ply: moveHistoryRef.current.length,
+            ucis: moveHistoryRef.current,
+            timeLimitOverride: engineMode === 'Deep' ? 2.2 : engineMode === 'Blitz' ? 0.95 : 0.35,
+            useBook: true,
+            alienGambits: true,
+          });
+          if (token !== searchTokenRef.current || fenRef.current !== targetFen) {
+            if (token === searchTokenRef.current) setSearching(false);
+            return;
+          }
+          setSearching(false);
+
+          if (res.error) {
+            setFooter(res.error, '#E85A5A');
+            return;
+          }
+          setCommittedFen(targetFen);
+          setCandidates(res.candidates || []);
+          setPreviewIndex(0);
+          setAnalysisInfo(res.info || {});
+          const top = res.candidates[0];
+          if (top) {
+            const depthTxt = res.info.book ? 'Book' : `Depth ${res.info.depth || 0}`;
+            const npsTxt = res.info.nps ? ` • ${Math.round(res.info.nps / 1000)}k NPS` : '';
+            setFooter(`FINALIZED: ${top.san} (${top.display}) • ${depthTxt}${npsTxt}`, '#4AC688');
+            appendLog('FINALIZED', `${top.san} [${top.uci}] ${Core.formatScoreCompact(top.score, side)} (${depthTxt})`);
+          } else {
+            setFooter('No legal moves in position.', '#F0B84C');
+          }
+        } catch (err) {
+          if (token === searchTokenRef.current) {
+            setSearching(false);
+            setFooter(`Analysis error: ${err instanceof Error ? err.message : String(err)}`, '#E85A5A');
+          }
         }
       }, 15);
     },
-    [Core, aiEnabled, fen, selectedSide, engineMode, style, eloSkill, fairPlay, allowGambitsAnyStyle, bestMoveOnly, multiArrowEnabled, moveHistory.length, appendLog, setFooter]
+    [Core, aiEnabled, fen, selectedSide, engineMode, style, eloSkill, fairPlay, allowGambitsAnyStyle, bestMoveOnly, multiArrowEnabled, appendLog, setFooter]
   );
 
   // Trigger Turn-Sync & Opponent-turn Ponder / Auto-Reply / Premove Verification & Execution
@@ -508,7 +601,7 @@ export default function App() {
           window.setTimeout(() => {
             if (fenRef.current !== nextFen) return;
             if (premoveRef.current?.manual) return;
-            const pRes = Core.computePonderPremove(nextFen, selectedSide, { style });
+            const pRes = Core.computePonderPremove(nextFen, selectedSide, { style, openingPlan: openingPlanRef.current });
             if (fenRef.current === nextFen && !premoveRef.current?.manual && pRes && pRes.premove && premoveEnabled) {
               const pmObj = { ...pRes.premove, originFen: nextFen, manual: false };
               premoveRef.current = pmObj;
@@ -559,7 +652,7 @@ export default function App() {
                   void syncLiveStockfishBar(afterReplyFen);
 
                   const pmKey = `${afterReplyFen}|${armedPremove?.uci || ''}`;
-                  const canCheckPm = armedPremove && (armedPremove.manual || premoveEnabled) && executedPremoveKeyRef.current !== pmKey;
+                  const canCheckPm = armedPremove && (armedPremove.manual || premoveEnabled) && (!armedPremove.originFen || armedPremove.originFen !== afterReplyFen) && executedPremoveKeyRef.current !== pmKey;
                   const canAutoExecPm = !!(armedPremove && (armedPremove.manual || premoveEnabled));
                   if (canCheckPm && armedPremove) {
                     const legalReply = C1.legalMoves(afterReplyFen) || [];
@@ -600,7 +693,7 @@ export default function App() {
         }
       } else {
         const pmKey = `${nextFen}|${queuedBeforeMove?.uci || ''}`;
-        const canCheckQueued = queuedBeforeMove && (queuedBeforeMove.manual || premoveEnabled) && executedPremoveKeyRef.current !== pmKey;
+        const canCheckQueued = queuedBeforeMove && (queuedBeforeMove.manual || premoveEnabled) && (!queuedBeforeMove.originFen || queuedBeforeMove.originFen !== nextFen) && executedPremoveKeyRef.current !== pmKey;
         const canAutoExecQueued = !!(queuedBeforeMove && (queuedBeforeMove.manual || premoveEnabled));
         if (canCheckQueued && queuedBeforeMove) {
           const legalReply = C1.legalMoves(nextFen) || [];
@@ -765,10 +858,15 @@ export default function App() {
     premoveRef.current = null;
     setPremove(null);
     const turn = (preset.fen.split(' ')[1] || 'w') === 'b' ? 'black' : 'white';
+    const nextPlan = Core?.generateOpeningPlan ? Core.generateOpeningPlan(turn, style) : 'alien';
+    setOpeningPlan(nextPlan);
+    openingPlanRef.current = nextPlan;
     setSelectedSide(turn);
     setFlipped(turn === 'black');
+    liveReviewQueueRef.current = [];
+    liveReviewQueuedKeysRef.current.clear();
     if (aiEnabled && autoAnalyze) {
-      window.setTimeout(() => runAnalysis(preset.fen, turn), 25);
+      window.setTimeout(() => runAnalysis(preset.fen, turn, nextPlan), 25);
     }
     if (aiEnabled) {
       void syncLiveStockfishBar(preset.fen);
@@ -919,21 +1017,41 @@ export default function App() {
   const isCommittedMatch = committedFen === fen && candidates.length > 0;
   const activeCand = isCommittedMatch ? (candidates[previewIndex] || candidates[0]) : undefined;
   const whiteScore = activeCand ? activeCand.score : 0;
-  const hasStockfishBar = stockfishBar.fen === fen && typeof stockfishBar.whiteCp === 'number' && !stockfishBar.unavailable;
-  const barWhiteScore = hasStockfishBar ? (stockfishBar.whiteCp as number) : whiteScore;
-  const barSourceBadge = stockfishBar.fen === fen && stockfishBar.pending
-    ? 'SF SYNC...'
-    : hasStockfishBar
-    ? (/lichess/i.test(stockfishBar.sourceLabel) ? 'LICHESS SF' : 'STOCKFISH')
-    : stockfishBar.fen === fen && stockfishBar.unavailable
-    ? 'SF OFFLINE'
-    : 'STOCKFISH';
-  const clampedScore = Math.max(-1100, Math.min(1100, barWhiteScore));
-  const evalRatio = Math.max(0.05, Math.min(0.95, 0.5 + clampedScore / 2200));
-  const whiteWinPct = Core ? Math.round(Core.ReviewHelpers.winPct(barWhiteScore)) : 50;
-
   const activeReviewRec = activeTab === 'Review' && reviewViewPly >= 1 ? reviewPlies[reviewViewPly - 1] : null;
   const activeReviewMoveUci = activeTab === 'Review' && reviewViewPly >= 1 ? reviewMoves[reviewViewPly - 1] : null;
+
+  const hasStockfishBar = stockfishBar.fen === fen && typeof stockfishBar.whiteCp === 'number' && !stockfishBar.unavailable;
+  const barWhiteScore =
+    activeTab === 'Review' && activeReviewRec
+      ? activeReviewRec.evalAfter
+      : hasStockfishBar
+      ? (stockfishBar.whiteCp as number)
+      : whiteScore;
+  const barSourceBadge =
+    activeTab === 'Review' && activeReviewRec
+      ? (/lichess/i.test(activeReviewRec.source) ? 'LI' : 'SF')
+      : stockfishBar.fen === fen && stockfishBar.pending
+      ? '..'
+      : hasStockfishBar
+      ? (/lichess/i.test(stockfishBar.sourceLabel) ? 'LI' : 'SF')
+      : stockfishBar.fen === fen && stockfishBar.unavailable
+      ? '--'
+      : 'SF';
+  const clampedScore = Math.max(-1100, Math.min(1100, barWhiteScore));
+  const evalRatio = Math.max(0.05, Math.min(0.95, 0.5 + clampedScore / 2200));
+  const formatVerticalBarScore = (cp: number): string => {
+    if (Math.abs(cp) >= 90000) {
+      const m = Math.max(1, Math.ceil((100000 - Math.abs(cp)) / 2));
+      return `${cp >= 0 ? '' : '-'}M${m}`;
+    }
+    const pawns = cp / 100;
+    if (Math.abs(pawns) < 0.05) return '0.0';
+    return `${pawns >= 0 ? '+' : ''}${pawns.toFixed(1)}`;
+  };
+  const verticalBarLabel =
+    activeTab !== 'Review' && stockfishBar.fen === fen && stockfishBar.unavailable && !isCommittedMatch
+      ? '--'
+      : formatVerticalBarScore(barWhiteScore);
 
   // Arrow vectors to render over the 800x800 SVG coordinate space (only committed decisions render)
   const overlayArrows = useMemo(() => {
@@ -1130,10 +1248,47 @@ export default function App() {
             ))}
           </div>
 
-          {/* Chessboard Container */}
-          <div className="relative w-full max-w-[580px] mx-auto aspect-square rounded-2xl overflow-hidden shadow-2xl border border-[#7AA2F7]/30 select-none">
-            {/* 8x8 Grid */}
-            <div className="grid grid-cols-8 grid-rows-8 w-full h-full">
+          {/* Chessboard + External Vertical Lichess-Style Stockfish Evaluation Bar */}
+          <div className="flex items-stretch justify-center gap-2.5 w-full max-w-[614px] mx-auto">
+            {/* External Vertical Stockfish Evaluation Bar */}
+            <div
+              className="relative w-[26px] shrink-0 rounded-lg overflow-hidden bg-[#1B1D24] border border-white/15 shadow-xl select-none"
+              title={`Stockfish Eval: ${verticalBarLabel} (${barSourceBadge})`}
+            >
+              <div
+                className="absolute inset-x-0 bg-[#F0EFEA] transition-all duration-300"
+                style={{
+                  height: `${(evalRatio * 100).toFixed(1)}%`,
+                  top: flipped ? 0 : undefined,
+                  bottom: flipped ? undefined : 0,
+                }}
+              />
+              <div className="absolute inset-x-0 top-1/2 h-px bg-[#7AA2F7]/55 -translate-y-1/2 z-10" />
+              <div
+                className="absolute inset-x-0 text-center text-[9px] font-black tabular-nums leading-none z-20"
+                style={{
+                  top: (!flipped && barWhiteScore >= 0) || (flipped && barWhiteScore < 0) ? undefined : 6,
+                  bottom: (!flipped && barWhiteScore >= 0) || (flipped && barWhiteScore < 0) ? 6 : undefined,
+                  color: barWhiteScore >= 0 ? '#141720' : '#F0EFEA',
+                }}
+              >
+                {verticalBarLabel}
+              </div>
+              <div
+                className="absolute inset-x-0 text-center text-[7px] font-extrabold tracking-wider opacity-70 z-20"
+                style={{
+                  top: (!flipped && barWhiteScore >= 0) || (flipped && barWhiteScore < 0) ? 6 : undefined,
+                  bottom: (!flipped && barWhiteScore >= 0) || (flipped && barWhiteScore < 0) ? undefined : 6,
+                  color: barWhiteScore >= 0 ? '#A8A199' : '#2E3240',
+                }}
+              >
+                {barSourceBadge}
+              </div>
+            </div>
+
+            <div className="relative flex-1 max-w-[580px] aspect-square rounded-2xl overflow-hidden shadow-2xl border border-[#7AA2F7]/30 select-none">
+              {/* 8x8 Grid */}
+              <div className="grid grid-cols-8 grid-rows-8 w-full h-full">
               {Array.from({ length: 64 }).map((_, idx) => {
                 const row = Math.floor(idx / 8);
                 const col = idx % 8;
@@ -1328,19 +1483,22 @@ export default function App() {
             })()}
 
             {/* Floating Opening / Gambit Tag */}
-            {aiEnabled && activeTab !== 'Review' && analysisInfo.openingTag && analysisInfo.openingTag.uci.length >= 4 && (() => {
-              const tag = analysisInfo.openingTag;
-              const sq = sqToCoords(tag.uci.slice(0, 2), flipped);
+            {aiEnabled && (() => {
+              const boardTag = activeTab !== 'Review' ? (analysisInfo.openingTag || openingInfo.openingTag) : openingInfo.openingTag;
+              if (!boardTag || !boardTag.text) return null;
+              const hasSq = boardTag.uci && boardTag.uci.length >= 4;
+              const sq = hasSq ? sqToCoords(boardTag.uci.slice(0, 2), flipped) : null;
               return (
                 <div
                   style={{
-                    left: `${Math.max(15, Math.min(85, (sq.col + 0.5) * 12.5))}%`,
-                    top: `${Math.max(5, sq.row * 12.5 - 1)}%`,
-                    backgroundColor: tag.warm ? '#D97757' : '#7AA2F7',
+                    left: sq ? `${Math.max(15, Math.min(85, (sq.col + 0.5) * 12.5))}%` : '8px',
+                    top: sq ? `${Math.max(5, sq.row * 12.5 - 1)}%` : '8px',
+                    transform: sq ? 'translate(-50%, -50%)' : 'none',
+                    backgroundColor: boardTag.warm ? '#D97757' : '#7AA2F7',
                   }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 px-2.5 py-0.5 rounded-full text-[10px] font-black text-[#100E12] shadow-lg whitespace-nowrap pointer-events-none z-20"
+                  className="absolute px-2.5 py-0.5 rounded-full text-[10px] font-black text-[#100E12] shadow-lg whitespace-nowrap pointer-events-none z-20"
                 >
-                  {tag.text}
+                  {boardTag.text}
                 </div>
               );
             })()}
@@ -1392,6 +1550,7 @@ export default function App() {
                 </div>
               );
             })()}
+            </div>
           </div>
 
           {/* Custom FEN Bar */}
@@ -1418,8 +1577,11 @@ export default function App() {
               premoveRef.current = null;
               setPremove(null);
               const turn = (fenInput.split(' ')[1] || 'w') === 'b' ? 'black' : 'white';
+              const nextPlan = Core?.generateOpeningPlan ? Core.generateOpeningPlan(turn, style) : 'alien';
+              setOpeningPlan(nextPlan);
+              openingPlanRef.current = nextPlan;
               setSelectedSide(turn);
-              runAnalysis(fenInput, turn);
+              runAnalysis(fenInput, turn, nextPlan);
               void syncLiveStockfishBar(fenInput);
             }}
             className="max-w-[580px] w-full mx-auto flex gap-2"
@@ -1514,8 +1676,11 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       const next = selectedSide === 'white' ? 'black' : 'white';
+                      const nextPlan = Core?.generateOpeningPlan ? Core.generateOpeningPlan(next, style) : 'alien';
+                      setOpeningPlan(nextPlan);
+                      openingPlanRef.current = nextPlan;
                       setSelectedSide(next);
-                      runAnalysis(fen, next);
+                      runAnalysis(fen, next, nextPlan);
                     }}
                     className={`h-[34px] rounded-[10px] border border-white/12 text-xs font-extrabold cursor-pointer ${
                       selectedSide === 'white' ? 'bg-[#C4C8D8] text-[#1F2330]' : 'bg-[#2C303E] text-[#F6F3EE]'
@@ -1541,44 +1706,23 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="text-xs font-semibold text-[#A8A199] truncate px-0.5">
-                  Opening: {analysisInfo.opening || openingName}
-                </div>
-
-                {/* Stockfish Live Evaluation Bar */}
-                <div className="bg-[#1D1B22] border border-[#717CA4]/24 rounded-[13px] px-3 py-2">
-                  <div className="flex items-center justify-between mb-1.5 gap-1.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-[10px] font-extrabold text-[#A8A199] tracking-wider">LIVE EVAL BAR</span>
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <div className="text-xs font-semibold text-[#A8A199] truncate">
+                    Opening: {openingInfo.name || analysisInfo.opening || 'Waiting for board'}
+                  </div>
+                  {openingInfo.name &&
+                    openingInfo.name !== 'Unknown / Unclassified' &&
+                    openingInfo.name !== 'Waiting for board' && (
                       <span
-                        className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded border ${
-                          hasStockfishBar
-                            ? 'bg-[#1C4838] text-[#4AC688] border-[#4AC688]/35'
-                            : stockfishBar.fen === fen && stockfishBar.unavailable
-                            ? 'bg-[#3B262C] text-[#F0B84C] border-[#F0B84C]/35'
-                            : 'bg-[#26304C] text-[#7AA2F7] border-[#7AA2F7]/35'
+                        className={`shrink-0 px-2 py-0.5 rounded-md text-[9.5px] font-extrabold tracking-wider border ${
+                          openingInfo.isGambit
+                            ? 'bg-[#D97757]/20 text-[#D97757] border-[#D97757]/45'
+                            : 'bg-[#7AA2F7]/15 text-[#7AA2F7] border-[#7AA2F7]/40'
                         }`}
                       >
-                        {barSourceBadge}
+                        {openingInfo.isGambit ? 'GAMBIT' : 'OPENING'}
                       </span>
-                    </div>
-                    <span className="text-[10px] font-extrabold text-[#7AA2F7] tabular-nums">
-                      W {whiteWinPct}% | B {100 - whiteWinPct}%
-                    </span>
-                    <span className="text-[11px] font-extrabold tabular-nums">
-                      {Core ? Core.formatScore(barWhiteScore) : 'EQUAL'}
-                    </span>
-                  </div>
-                  <div className="relative h-4 bg-[#1D1F27] rounded-lg overflow-hidden">
-                    <div
-                      className="absolute inset-y-0 right-0 bg-[#E8EBF4] transition-all duration-300"
-                      style={{ width: `${(evalRatio * 100).toFixed(1)}%` }}
-                    />
-                    <div
-                      className="absolute inset-y-0 w-0.5 bg-[#7AA2F7] -translate-x-1/2 transition-all duration-300"
-                      style={{ left: `${((1 - evalRatio) * 100).toFixed(1)}%` }}
-                    />
-                  </div>
+                    )}
                 </div>
 
                 {/* Best Move Card */}
@@ -1906,7 +2050,13 @@ export default function App() {
                 <div className="bg-[#1D1B22] border border-[#717CA4]/24 rounded-[13px] p-2.5 grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setSelectedSide((s) => (s === 'white' ? 'black' : 'white'))}
+                    onClick={() => {
+                      const next = selectedSide === 'white' ? 'black' : 'white';
+                      const nextPlan = Core?.generateOpeningPlan ? Core.generateOpeningPlan(next, style) : 'alien';
+                      setOpeningPlan(nextPlan);
+                      openingPlanRef.current = nextPlan;
+                      setSelectedSide(next);
+                    }}
                     className={`col-span-2 h-9 rounded-[10px] border border-white/12 text-[11.5px] font-extrabold cursor-pointer ${
                       selectedSide === 'white' ? 'bg-[#C4C8D8] text-[#1F2330]' : 'bg-[#2C303E] text-[#F6F3EE]'
                     }`}
@@ -1923,7 +2073,14 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => C1 && setStyle((s) => cycleFrom(C1.STYLES, s))}
+                    onClick={() => {
+                      if (!C1) return;
+                      const nextStyle = cycleFrom(C1.STYLES, style);
+                      const nextPlan = Core?.generateOpeningPlan ? Core.generateOpeningPlan(selectedSide, nextStyle) : 'alien';
+                      setOpeningPlan(nextPlan);
+                      openingPlanRef.current = nextPlan;
+                      setStyle(nextStyle);
+                    }}
                     className="h-9 rounded-[10px] border border-white/12 bg-[#E85A5A] text-[11.5px] font-extrabold cursor-pointer"
                   >
                     STYLE: {style.toUpperCase()}

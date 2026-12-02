@@ -1104,6 +1104,47 @@
       return nextBoard;
     },
 
+    _matchesPlan(line, openingPlan) {
+      if (!line || !openingPlan) return false;
+      const n = String(line.name || "").toLowerCase();
+      switch (openingPlan) {
+        case "alien":
+          return n.includes("alien gambit") || n.includes("martian gambit");
+        case "evans":
+          return n.includes("evans gambit") || n.includes("giuoco") || n.includes("italian");
+        case "vienna":
+          return n.includes("vienna");
+        case "ruy":
+          return n.includes("ruy lopez");
+        case "scotch":
+          return n.includes("scotch");
+        case "queens_gambit":
+          return n.includes("queen's gambit") || n.includes("catalan");
+        case "london":
+          return n.includes("london system");
+        case "english":
+          return n.includes("english opening");
+        case "caro":
+          return n.includes("caro-kann") || n.includes("slav");
+        case "sicilian":
+          return n.includes("sicilian");
+        case "french":
+          return n.includes("french");
+        case "e5":
+          return n.includes("ruy lopez") || n.includes("italian") || n.includes("scotch") || n.includes("king's knight");
+        case "stafford":
+          return n.includes("stafford") || n.includes("petrov");
+        case "kid":
+          return n.includes("king's indian") || n.includes("pirc");
+        case "nimzo":
+          return n.includes("nimzo-indian") || n.includes("queen's gambit declined");
+        case "scandinavian":
+          return n.includes("scandinavian");
+        default:
+          return false;
+      }
+    },
+
     findCandidates(board, selectedSide, options = {}) {
       if (!this.enabled || !board || !selectedSide) return null;
       const index = this._ensureIndex();
@@ -1112,8 +1153,10 @@
 
       const styleName = options.style || "Normal";
       const allowAnyGambit = options.allowGambitsAnyStyle !== false;
+      const openingPlan = options.openingPlan || "";
       const aggressive = { Alien: true, Tal: true, Morphy: true, Aggressive: true, Kasparov: true };
       const solid = { Defensive: true, Passive: true, Petrosian: true, Karpov: true };
+      const hasPlanHit = !!(openingPlan && hits.some((h) => this._matchesPlan(h.line, openingPlan)));
 
       const bestByUci = new Map();
       let bestGambitInfo = null;
@@ -1123,11 +1166,22 @@
       for (const hit of hits) {
         let priority = 1000 - hit.lineOrder;
         if (hit.line.styles && hit.line.styles.includes(styleName)) priority += 500;
+        if (hasPlanHit) {
+          if (this._matchesPlan(hit.line, openingPlan)) priority += 1400;
+          else priority -= 600;
+        }
         if (hit.line.gambit) {
-          if (aggressive[styleName]) priority += 450;
-          else if (allowAnyGambit) priority += (styleName === "Normal" ? 220 : 120);
-          else if (solid[styleName]) priority -= 300;
-          else priority -= 80;
+          if (openingPlan && openingPlan !== "alien" && this._matchesPlan(hit.line, openingPlan)) {
+            priority += 260;
+          } else if (aggressive[styleName]) {
+            priority += (styleName === "Alien" || openingPlan === "alien") ? 450 : 220;
+          } else if (allowAnyGambit) {
+            priority += (styleName === "Normal" ? 200 : 120);
+          } else if (solid[styleName]) {
+            priority -= 300;
+          } else {
+            priority -= 80;
+          }
         }
         const prev = bestByUci.get(hit.nextUci);
         if (!prev || priority > prev.priority) {
@@ -1184,6 +1238,33 @@
       };
     },
   };
+
+  const OPENING_PLANS_WHITE_VARIETY = ["evans", "vienna", "ruy", "scotch", "queens_gambit", "london", "english"];
+  const OPENING_PLANS_BLACK_VARIETY = ["sicilian", "french", "e5", "stafford", "kid", "nimzo", "scandinavian"];
+
+  function generateOpeningPlan(side, style, seedInput) {
+    const color = side === "black" ? "black" : "white";
+    let r1;
+    let r2;
+    if (typeof seedInput === "number" && Number.isFinite(seedInput)) {
+      const h1 = (Math.imul(Math.floor(seedInput) ^ 0x9e3779b9, 2654435761) >>> 0);
+      const h2 = (Math.imul(h1 ^ 0x85ebca6b, 2246822519) >>> 0);
+      r1 = (h1 % 10000) / 10000;
+      r2 = (h2 % 10000) / 10000;
+    } else {
+      r1 = Math.random();
+      r2 = Math.random();
+    }
+    if (color === "white") {
+      if (style === "Alien") return "alien";
+      if (r1 < 0.58) return "alien";
+      const idx = Math.floor(r2 * OPENING_PLANS_WHITE_VARIETY.length) % OPENING_PLANS_WHITE_VARIETY.length;
+      return OPENING_PLANS_WHITE_VARIETY[idx];
+    }
+    if (r1 < 0.58) return "caro";
+    const idx = Math.floor(r2 * OPENING_PLANS_BLACK_VARIETY.length) % OPENING_PLANS_BLACK_VARIETY.length;
+    return OPENING_PLANS_BLACK_VARIETY[idx];
+  }
 
   // Exact actual-move ECO opening prefixes (strictly ordered; defining ply must have been played)
   const ACTUAL_OPENING_TABLE = [
@@ -1418,6 +1499,38 @@
     if (matchedPrefixName) return matchedPrefixName;
     if (pieceHash(board) === pieceHash(fenToBoardState(STD_START_FEN).board)) return "Starting Position";
     return "Unclassified";
+  }
+
+  function detectOpeningInfo(board, sideToMove, fen, ucis, chosenCand, searchInfo) {
+    const name = detectOpening(board, sideToMove, fen, ucis);
+    const low = String(name || "").toLowerCase();
+    const recognizedGambit =
+      low.includes("gambit") ||
+      low.includes("fried liver") ||
+      low.includes("traxler") ||
+      low.includes("marshall attack");
+
+    let activeGambit = null;
+    if (searchInfo && searchInfo.gambit && chosenCand && chosenCand.uci) {
+      const gambitUci = normalizeCastlingUci(board, sideToMove, searchInfo.gambit.uci);
+      if (chosenCand.uci === gambitUci) {
+        activeGambit = { uci: gambitUci, name: searchInfo.gambit.name };
+      }
+    }
+
+    const isGambit = !!(recognizedGambit || activeGambit || (chosenCand && chosenCand.book && chosenCand.gambit));
+    const displayText = activeGambit ? activeGambit.name : name;
+    let openingTag = null;
+    if (displayText && displayText !== "Waiting for position" && displayText !== "Starting Position" && displayText !== "Unclassified") {
+      openingTag = {
+        text: String(displayText).toUpperCase(),
+        uci: activeGambit ? activeGambit.uci : (chosenCand && chosenCand.uci ? chosenCand.uci : ""),
+        warm: isGambit,
+        isGambit,
+      };
+    }
+
+    return { name, isGambit, activeGambit, openingTag };
   }
 
   // ============================================================================
@@ -2132,24 +2245,67 @@
     const myClock = typeof opts.myClock === "number" ? opts.myClock : null;
     const ply = typeof opts.ply === "number" ? opts.ply : 0;
 
+    const openingPlan = typeof opts.openingPlan === "string" ? opts.openingPlan : "";
     const eloProfile = ELO_SKILL_PROFILES[eloSkill] || ELO_SKILL_PROFILES.Full;
     const isFullElo = !eloSkill || eloSkill === "Full";
     const threats = opts.skipDiagnostics ? null : scanThreats(board, selectedSide, state);
     const opening = detectOpening(board, selectedSide, fen, opts.ucis);
     const allowBookForTier = opts.useBook !== false && (isFullElo || ply < (eloProfile.bookMaxPly || 0));
 
-    // 1) Check OpeningBook first (only when enabled and within Elo tier's opening knowledge)
+    // 1) Check OpeningBook first (only when enabled, within Elo tier, and tactically sound)
     let rawCandidates = null;
     let info = null;
     if (allowBookForTier) {
       const bookHit = OpeningBook.findCandidates(board, selectedSide, {
         style,
         allowGambitsAnyStyle,
+        openingPlan,
         meta: state,
       });
       if (bookHit && bookHit.candidates && bookHit.candidates.length > 0) {
         const filteredBook = filterSafetyCandidates(board, selectedSide, bookHit.candidates, state);
-        if (filteredBook.safe.length > 0) {
+        const topBook = filteredBook.safe[0];
+        let bookSafeOk = !!(topBook && (topBook.gambit || !topBook.safetyWarning));
+        // If opponent played into a sharp position (ply >= 3), verify book move is not tactically refuted
+        if (bookSafeOk && ply >= 3 && C1 && !C1.isRunning()) {
+          const topBookUci = moveToCoordinates(topBook.move);
+          const quickBest = C1.search({
+            fen,
+            timeLimit: 0.045,
+            softLimit: 0.025,
+            minDepth: 3,
+            maxDepth: 6,
+            multiPV: 1,
+            useBook: false,
+            style,
+            qchecks: true,
+            singular: false,
+          });
+          if (quickBest && quickBest.lines && quickBest.lines[0] && quickBest.lines[0].uci !== topBookUci) {
+            const forcedBook = C1.search({
+              fen,
+              onlyMoves: [topBookUci],
+              timeLimit: 0.04,
+              softLimit: 0.02,
+              minDepth: 3,
+              maxDepth: 6,
+              multiPV: 1,
+              useBook: false,
+              style,
+              qchecks: true,
+              singular: false,
+            });
+            const bestSc = quickBest.lines[0].score;
+            const bookSc = (forcedBook && forcedBook.lines && forcedBook.lines[0]) ? forcedBook.lines[0].score : bestSc;
+            const lossCp = bestSc - bookSc;
+            const isAlienLine = topBook.opening && String(topBook.opening).toLowerCase().includes("alien");
+            const maxBookLoss = isAlienLine ? 220 : (topBook.gambit ? 145 : 85);
+            if (lossCp > maxBookLoss || (bestSc >= 29000 && bookSc < 29000) || (bookSc <= -29000 && bestSc > -29000)) {
+              bookSafeOk = false;
+            }
+          }
+        }
+        if (bookSafeOk) {
           rawCandidates = filteredBook.safe;
           info = Object.assign({}, bookHit.info, { safetyRejectedCount: filteredBook.rejected.length });
         }
@@ -2246,6 +2402,7 @@
         multiPV: lineCount,
         multiPvBudget,
         style,
+        openingPlan,
         useBook: allowBookForTier,
         alienGambits: allowBookForTier && opts.alienGambits !== false,
         allowGambitsAnyStyle: allowBookForTier && allowGambitsAnyStyle,
@@ -2361,18 +2518,12 @@
     }
     const chosenIsBook = !!(chosen && chosen.book);
     if (!chosenIsBook && info) info.book = false;
+    const openInfo = detectOpeningInfo(board, selectedSide, fen, opts.ucis, chosen, info);
     if (info) {
-      info.gambit = activeGambit;
-      info.gambitPlayed = !!(activeGambit || (chosen && chosen.gambit));
-      info.opening = opening;
-      info.openingName = opening;
-    }
-
-    let openingTag = null;
-    if (activeGambit) {
-      openingTag = { text: String(activeGambit.name).toUpperCase(), uci: activeGambit.uci, warm: true };
-    } else if (chosenIsBook && opening && opening !== "Unclassified" && opening !== "Starting Position" && chosen) {
-      openingTag = { text: String(opening).toUpperCase(), uci: chosen.uci, warm: false };
+      info.gambit = openInfo.activeGambit;
+      info.gambitPlayed = openInfo.isGambit;
+      info.opening = openInfo.name;
+      info.openingName = openInfo.name;
     }
 
     return {
@@ -2384,8 +2535,10 @@
         fairPlayDelaySec,
         fairPlayHumanized: FairPlay.lastHumanized,
         eloSkill,
-        opening,
-        openingTag,
+        opening: openInfo.name,
+        isGambit: openInfo.isGambit,
+        openingTag: openInfo.openingTag,
+        openingPlan,
       }),
       threats,
     };
@@ -2502,11 +2655,17 @@
       if (stC) {
         const cands = claudeLinesToCandidates(stC.board, selectedSide, res.lines, stC);
         const bookHit = (stC.fullmove <= 9)
-          ? OpeningBook.findCandidates(stC.board, selectedSide, { style: opts.style || "Normal", allowGambitsAnyStyle: true, meta: stC })
+          ? OpeningBook.findCandidates(stC.board, selectedSide, {
+              style: opts.style || "Normal",
+              allowGambitsAnyStyle: true,
+              openingPlan: opts.openingPlan || "",
+              meta: stC,
+            })
           : null;
         plans[fenC] = {
           oppReplyUci: reply.uci,
           oppWeight: reply.weight,
+          oppScore: reply.score,
           legalCount: generateLegalMoves(stC.board, selectedSide, stC).length,
           candidates: formatCandidatesForTransport(cands, stC.board, selectedSide, stC),
           topScore: top,
@@ -2523,7 +2682,7 @@
         };
       }
       for (const l of res.lines) {
-        if (l.score >= top - 30) {
+        if (l.score >= top - 22) {
           cover[l.uci] = (cover[l.uci] || 0) + reply.weight;
         }
       }
@@ -2546,25 +2705,30 @@
     }
 
     let premove = null;
-    if (bestUci && covered >= 0.65 && bestVal >= 0.68 && stateP1) {
+    if (bestUci && covered >= 0.72 && bestVal >= 0.74 && stateP1) {
       const norm = normalizeCastlingUci(stateP1.board, selectedSide, bestUci);
       const ff = norm.charCodeAt(0) - 96;
       const fr = parseInt(norm[1], 10);
       const piece = stateP1.board[fr] && stateP1.board[fr][ff];
       if (piece && piece.color === selectedSide) {
-        // Safety & classification gate across all stepped opponent replies
         const C1 = getClaude1();
-        const oppColor = opposite(selectedSide);
         const normLow = norm.toLowerCase();
+        const fromSq = normLow.slice(0, 2);
         const toSq = normLow.slice(2, 4);
+        const fromC = squareCoordinates(fromSq);
+        const toC = squareCoordinates(toSq);
+        const homeRank = selectedSide === "white" ? 1 : 8;
+        const pawnHomeRank = selectedSide === "white" ? 2 : 7;
+
         let maxLoss = 0;
         let minTopScore = Infinity;
         let anyUnsafe = false;
         let isForcedMate = true;
         let hasAnyPlan = false;
         let recaptureWeight = 0;
-        let singleBestWeight = 0;
-        let bookMatchWeight = 0;
+        let captureWeight = 0;
+        let developmentWeight = 0;
+        let strategicWeight = 0;
 
         for (const [fenC, plan] of Object.entries(plans || {})) {
           hasAnyPlan = true;
@@ -2573,17 +2737,17 @@
           if (topSc < minTopScore) minTopScore = topSc;
           if (topSc < 29000) isForcedMate = false;
 
+          const stC = fenToBoardState(fenC);
+          const mvObj = stC ? findLegalMoveByUci(stC.board, selectedSide, normLow, stC) : null;
+          if (!mvObj) {
+            if (w >= 0.08) anyUnsafe = true;
+            continue;
+          }
+
           let candScore = plan.goodScores && typeof plan.goodScores[normLow] === "number"
             ? plan.goodScores[normLow]
             : null;
           if (candScore === null && C1 && !C1.isRunning()) {
-            const stC = fenToBoardState(fenC);
-            const mvObj = stC ? findLegalMoveByUci(stC.board, selectedSide, normLow, stC) : null;
-            if (!mvObj) {
-              // Not even legal after this significant reply -> unsafe unless tiny branch
-              if (w >= 0.12) anyUnsafe = true;
-              continue;
-            }
             const chkRes = C1.search({
               fen: fenC,
               onlyMoves: [normLow],
@@ -2599,54 +2763,96 @@
             candScore = (chkRes && chkRes.lines && chkRes.lines[0]) ? chkRes.lines[0].score : topSc - 250;
           }
 
+          // Strict immediate safety verification: never hang a Queen/piece or allow mate across plausible replies
+          const safeCand = { move: mvObj, score: claudeScoreToHub(candScore != null ? candScore : topSc, selectedSide) };
+          const imm = candidatePassesImmediateSafety(stC.board, selectedSide, safeCand);
+          if (!imm.accepted || safeCand.safetyWarning || (safeCand.safetyPenalty || 0) >= 180) {
+            if (w >= 0.08) anyUnsafe = true;
+          }
+
           if (candScore !== null) {
             const loss = topSc - candScore;
             if (loss > maxLoss && w >= 0.08) maxLoss = loss;
-            // Reject any premove that drops mate or hangs >=120cp on a plausible reply
-            if ((topSc >= 29000 && candScore < 29000 && w >= 0.08) || (loss > 110 && w >= 0.08)) {
+            if ((topSc >= 29000 && candScore < 29000 && w >= 0.06) || (loss > 45 && w >= 0.08)) {
               anyUnsafe = true;
             }
-            if (candScore <= -29000 && topSc > -29000 && w >= 0.06) {
+            if (candScore <= -29000 && topSc > -29000 && w >= 0.05) {
               anyUnsafe = true;
             }
           }
 
+          // 1) Recapture: opponent captured our piece on toSq and we safely recapture
           const oppTo = plan.oppReplyUci ? plan.oppReplyUci.slice(2, 4).toLowerCase() : "";
-          const oppSt = stateP1.board;
           const oppC = oppTo ? squareCoordinates(oppTo) : null;
-          const oppCapturesOurs = !!(oppC && oppSt[oppC.rank] && oppSt[oppC.rank][oppC.file] && oppSt[oppC.rank][oppC.file].color === selectedSide);
-          if (oppTo === toSq && oppCapturesOurs && candScore !== null && (topSc - candScore) <= 35) {
+          const oppCapturesOurs = !!(oppC && stateP1.board[oppC.rank] && stateP1.board[oppC.rank][oppC.file] && stateP1.board[oppC.rank][oppC.file].color === selectedSide);
+          const lossHere = candScore !== null ? (topSc - candScore) : 999;
+          if (oppTo === toSq && oppCapturesOurs && mvObj.capture && lossHere <= 20) {
             recaptureWeight += w;
           }
-          if (plan.legalCount <= 2 || (topSc - (Number(plan.secondScore) || -INF_FALLBACK)) >= 175) {
-            singleBestWeight += w;
+
+          // 2) Valuable / safe capture (not blind equal/losing trades)
+          if (mvObj.capture && lossHere <= 20) {
+            const capVal = PIECE_VALUES[mvObj.capture.kind] || 100;
+            const attVal = PIECE_VALUES[mvObj.piece.kind] || 100;
+            const nextB = mvObj._nextBoard || applyMoveObj(stC.board, mvObj);
+            const targetDefended = isSquareAttacked(stC.board, mvObj.toFile, mvObj.toRank, opposite(selectedSide));
+            const improvesPos = candScore !== null && candScore >= -80 && (!targetDefended || capVal > attVal || (topSc - (Number(plan.secondScore) || -INF_FALLBACK)) >= 90);
+            if (improvesPos && !isSquareAttacked(nextB, mvObj.toFile, mvObj.toRank, opposite(selectedSide)) || capVal > attVal || !targetDefended) {
+              captureWeight += w;
+            }
           }
-          if (plan.bookUci && plan.bookUci.toLowerCase() === normLow) {
-            bookMatchWeight += w;
+
+          // 3) Natural piece development / castling in opening without hanging
+          const isCastle = !!mvObj.castle;
+          const isMinorDev = (mvObj.piece.kind === "knight" || mvObj.piece.kind === "bishop") &&
+            fromC && toC && fromC.rank === homeRank && toC.rank !== homeRank &&
+            toC.file >= 2 && toC.file <= 7;
+          if ((isCastle || isMinorDev) && stateP1.fullmove <= 12 && lossHere <= 15) {
+            const nextB = mvObj._nextBoard || applyMoveObj(stC.board, mvObj);
+            if (!isSquareAttacked(nextB, mvObj.toFile, mvObj.toRank, opposite(selectedSide)) || isCastle) {
+              developmentWeight += w;
+            }
+          }
+
+          // 4) Sound strategic progression (central space, open file rook, promotion, tactical check, book continuation)
+          const isCenterPawn = mvObj.piece.kind === "pawn" && fromC && toC &&
+            fromC.rank === pawnHomeRank && (toC.file === 4 || toC.file === 5 || toC.file === 3);
+          const isPromo = !!mvObj.promotion;
+          const nextBStrat = mvObj._nextBoard || applyMoveObj(stC.board, mvObj);
+          const isCheckMove = isKingInCheck(nextBStrat, opposite(selectedSide));
+          const isRookFile = mvObj.piece.kind === "rook" && toC && !stC.board.some((row, rk) => rk >= 2 && rk <= 7 && row && row[toC.file] && row[toC.file].kind === "pawn" && row[toC.file].color === selectedSide);
+          const isBookCont = !!(plan.bookUci && plan.bookUci.toLowerCase() === normLow);
+          if ((isCenterPawn || isPromo || isCheckMove || isRookFile || isBookCont) && lossHere <= 15) {
+            strategicWeight += w;
           }
         }
 
         if (!hasAnyPlan) isForcedMate = false;
 
-        if (!anyUnsafe && maxLoss <= 45) {
+        // Strictly reject trivial "only move / forced move" premoves unless they fall under an actual strategic justification
+        if (!anyUnsafe && maxLoss <= 22) {
           let category = null;
           let reason = null;
           const recShare = covered > 0 ? recaptureWeight / covered : 0;
-          const forcedShare = covered > 0 ? singleBestWeight / covered : 0;
-          const bookShare = covered > 0 ? bookMatchWeight / covered : 0;
+          const capShare = covered > 0 ? captureWeight / covered : 0;
+          const devShare = covered > 0 ? developmentWeight / covered : 0;
+          const stratShare = covered > 0 ? strategicWeight / covered : 0;
 
-          if (isForcedMate && bestVal >= 0.72 && minTopScore >= 29000) {
+          if (isForcedMate && bestVal >= 0.78 && minTopScore >= 29000) {
             category = "FORCED_MATE";
             reason = "Forced checkmate sequence across all opponent defenses";
-          } else if (recShare >= 0.65 && bestVal >= 0.72 && maxLoss <= 25) {
+          } else if (recShare >= 0.70 && bestVal >= 0.76 && maxLoss <= 20) {
             category = "RECAPTURE";
-            reason = `Clear recapture on ${toSq} after expected exchange`;
-          } else if (forcedShare >= 0.78 && bestVal >= 0.76 && maxLoss <= 30) {
-            category = "FORCED_RESPONSE";
-            reason = "Only sound response across opponent's main continuations";
-          } else if (bookShare >= 0.78 && bestVal >= 0.78 && maxLoss <= 25 && covered >= 0.72) {
-            category = "OPENING_BOOK";
-            reason = "Verified established opening sequence";
+            reason = `Safe recapture on ${toSq} after expected exchange`;
+          } else if (capShare >= 0.72 && bestVal >= 0.76 && maxLoss <= 20) {
+            category = "CAPTURE";
+            reason = `Valuable tactical capture on ${toSq} verified safe across lines`;
+          } else if (devShare >= 0.75 && bestVal >= 0.78 && maxLoss <= 15) {
+            category = "DEVELOPMENT";
+            reason = "Sound piece development / king safety improving activity";
+          } else if (stratShare >= 0.74 && bestVal >= 0.84 && covered >= 0.80 && maxLoss <= 12) {
+            category = "STRATEGIC";
+            reason = "Strategically justified continuation verified safe across replies";
           }
 
           if (category) {
@@ -2718,7 +2924,9 @@
     candidatePassesImmediateSafety,
     filterSafetyCandidates,
     applyEloSkill,
+    generateOpeningPlan,
     detectOpening,
+    detectOpeningInfo,
     scanThreats,
     claudeScoreToHub,
     formatScore,

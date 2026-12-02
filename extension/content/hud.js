@@ -103,20 +103,13 @@
         padding: 8px 12px;
       }
       .ctrl-row { display: grid; grid-template-columns: 22% 28% 28% 22%; gap: 5px; width: 100%; }
-      .opening-line { font-size: 12px; color: #A8A199; font-weight: 600; padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-      .eval-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; gap: 6px; }
-      .eval-title-wrap { display: flex; align-items: center; gap: 5px; min-width: 0; }
-      .eval-title { font-size: 10px; font-weight: 800; color: #A8A199; letter-spacing: 0.04em; }
-      .eval-src-badge {
-        font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 5px;
-        background: #223E68; color: #7AA2F7; border: 1px solid rgba(122,162,247,0.35);
+      .opening-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; min-height: 20px; }
+      .opening-line { font-size: 12px; color: #A8A199; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+      .opening-tag-pill {
+        flex-shrink: 0; height: 18px; padding: 0 7px; border-radius: 6px; font-size: 9px; font-weight: 900;
+        letter-spacing: 0.05em; display: none; align-items: center; justify-content: center;
+        border: 1px solid rgba(255,255,255,0.14);
       }
-      .win-pct { font-size: 10px; font-weight: 800; color: #7AA2F7; font-variant-numeric: tabular-nums; }
-      .eval-val { font-size: 11px; font-weight: 800; color: #F6F3EE; font-variant-numeric: tabular-nums; }
-      .eval-bar { position: relative; height: 16px; background: #1D1F27; border-radius: 8px; overflow: hidden; }
-      .eval-fill { position: absolute; top: 0; bottom: 0; right: 0; background: #E8EBF4; transition: width 0.28s ease-out; }
-      .eval-marker { position: absolute; top: 0; bottom: 0; width: 2px; background: #7AA2F7; transform: translateX(-50%); transition: left 0.28s ease-out; }
 
       .best-top { display: flex; justify-content: space-between; align-items: flex-start; }
       .best-badge { font-size: 10px; font-weight: 800; color: #4AC688; letter-spacing: 0.05em; display: flex; align-items: center; gap: 5px; }
@@ -339,24 +332,10 @@
     const autoBtn = createEl("button", "btn", "AUTO: OFF");
     ctrlRow.append(aiBtn, sideBtn, modeBtn, autoBtn);
 
+    const openingRow = createEl("div", "opening-row");
     const openingLbl = createEl("div", "opening-line", "Opening: waiting for Chess.com / Lichess board");
-
-    const evalPanel = createEl("div", "panel");
-    const evalHead = createEl("div", "eval-head");
-    const evalTitleWrap = createEl("div", "eval-title-wrap");
-    const evalTitle = createEl("span", "eval-title", "LIVE EVAL BAR");
-    const evalSrcBadge = createEl("span", "eval-src-badge", "STOCKFISH");
-    evalTitleWrap.append(evalTitle, evalSrcBadge);
-    const winPctLbl = createEl("span", "win-pct", "W 50% | B 50%");
-    const evalText = createEl("span", "eval-val", "EQUAL");
-    evalHead.append(evalTitleWrap, winPctLbl, evalText);
-    const evalBar = createEl("div", "eval-bar");
-    const evalFill = createEl("div", "eval-fill");
-    evalFill.style.width = "50%";
-    const evalMarker = createEl("div", "eval-marker");
-    evalMarker.style.left = "50%";
-    evalBar.append(evalFill, evalMarker);
-    evalPanel.append(evalHead, evalBar);
+    const openingTagPill = createEl("span", "opening-tag-pill", "OPENING");
+    openingRow.append(openingLbl, openingTagPill);
 
     const bestPanel = createEl("div", "panel");
     const bestTop = createEl("div", "best-top");
@@ -386,7 +365,7 @@
 
     const analyzeBtn = createEl("button", "analyze-btn", "ANALYZE LIVE BOARD");
 
-    analyzePage.append(ctrlRow, openingLbl, evalPanel, bestPanel, topTitle, ...moveRows, liveStrip, analyzeBtn);
+    analyzePage.append(ctrlRow, openingRow, bestPanel, topTitle, ...moveRows, liveStrip, analyzeBtn);
     content.appendChild(analyzePage);
 
     // ---- THREATS PAGE ----
@@ -517,10 +496,10 @@
     const modeInfoPanel = createEl("div", "panel mode-info");
     modeInfoPanel.innerHTML =
       "CLAUDE 7 ENGINE • King-Sac Search Extension + Fixed History + Rapid Instant (~200ms)<br>" +
-      "INSTANT / BLITZ / DEEP • high-NPS iterative deepening with +200-300 Elo calibrated tiers<br>" +
-      "PREMOVE • classifies Forced Mate, Recaptures, Forced Responses &amp; Safe Opening Lines<br>" +
-      "LIVE BAR &amp; REVIEW • strictly Stockfish / Lichess Cloud verified (zero local fallback for Live Review)<br>" +
-      "BOOK • 221 named opening lines incl. Witty Alien Gambit (7.Bc4+ / 8.Qd3+), Martian &amp; Danish gambits";
+      "INSTANT / BLITZ / DEEP • high-NPS iterative deepening with calibrated Elo tiers<br>" +
+      "PREMOVE • selective Recaptures, Safe Captures, Development, Strategic Moves &amp; Forced Mate<br>" +
+      "BOARD EVAL BAR &amp; REVIEW • vertical Lichess-style Stockfish bar + queued Stockfish / Lichess Cloud review<br>" +
+      "BOOK • randomized per-game opening selection (Alien Gambit / Caro-Kann defaults + variety)";
 
     settingsPage.append(setTitle, setPanel, modeInfoPanel);
     content.appendChild(settingsPage);
@@ -575,7 +554,7 @@
     els = {
       hub, launcher, fpPill, livePill, engPill, tabBtns,
       pages: { Analyze: analyzePage, Threats: threatsPage, Review: reviewPage, Settings: settingsPage },
-      aiBtn, sideBtn, modeBtn, autoBtn, openingLbl, evalSrcBadge, winPctLbl, evalText, evalFill, evalMarker,
+      aiBtn, sideBtn, modeBtn, autoBtn, openingLbl, openingTagPill,
       bestBadge, bestBadgeTxt, bestMoveTxt, bestSanTxt, expectedReplyTxt, moveRows, liveBadge, liveInfo, analyzeBtn,
       checkStatusLbl, hangBody, atkBody, capBody, tgtBody,
       revStartBtn, revSrcBtn, revLiveBtn, revStatusLbl, revAccLbl, revCountsLbl,
@@ -622,6 +601,7 @@
     statusText: "Ready — open Chess.com or Lichess and press Analyze.",
     statusColor: "#A8A199",
     opening: "waiting for Chess.com / Lichess board",
+    isGambit: false,
     evalWhiteScore: 0,
     evalSource: "STOCKFISH",
     stockfishEval: { fen: "", whiteCp: null, sourceLabel: "STOCKFISH", pending: false, unavailable: false },
@@ -1050,13 +1030,30 @@
     updateThreats,
     updateLiveReviewStrip,
     updateReviewUI,
-    setOpening: (txt) => {
-      uiSnapshot.opening = txt || "waiting for Chess.com / Lichess board";
+    setOpening: (txt, isGambit) => {
+      const cleanTxt = txt || "waiting for Chess.com / Lichess board";
+      const gambitFlag = typeof isGambit === "boolean"
+        ? isGambit
+        : /gambit|fried liver|traxler|marshall attack/i.test(cleanTxt);
+      uiSnapshot.opening = cleanTxt;
+      uiSnapshot.isGambit = gambitFlag;
       if (!els.openingLbl) return;
-      const next = "Opening: " + txt;
-      if (next !== lastOpeningSig) {
-        lastOpeningSig = next;
+      const next = "Opening: " + cleanTxt;
+      const sig = `${next}|${gambitFlag}`;
+      if (sig !== lastOpeningSig) {
+        lastOpeningSig = sig;
         els.openingLbl.textContent = next;
+        if (els.openingTagPill) {
+          const idle = /waiting|starting position|unclassified/i.test(cleanTxt);
+          if (idle) {
+            els.openingTagPill.style.display = "none";
+          } else {
+            els.openingTagPill.style.display = "inline-flex";
+            els.openingTagPill.textContent = gambitFlag ? "GAMBIT" : "OPENING";
+            els.openingTagPill.style.background = gambitFlag ? "#D97757" : "#26304C";
+            els.openingTagPill.style.color = gambitFlag ? "#100E12" : "#7AA2F7";
+          }
+        }
       }
     },
     setAnalyzingButton,

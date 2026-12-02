@@ -45,18 +45,9 @@
           <button id="auto-btn" class="btn">AUTO: OFF</button>
         </div>
 
-        <div id="opening-lbl" class="opening-line">Opening: waiting for Chess.com / Lichess board</div>
-
-        <div class="panel">
-          <div class="eval-head">
-            <span class="eval-title">LIVE EVAL <span id="eval-src-badge" style="font-size:9px;padding:1px 5px;border-radius:5px;background:#1C4838;color:#4AC688;margin-left:3px;">STOCKFISH</span></span>
-            <span id="win-pct-lbl" class="win-pct">W 50% | B 50%</span>
-            <span id="eval-text" class="eval-val">EQUAL</span>
-          </div>
-          <div class="eval-bar">
-            <div id="eval-fill" class="eval-fill" style="width: 50%"></div>
-            <div id="eval-marker" class="eval-marker" style="left: 50%"></div>
-          </div>
+        <div class="opening-row">
+          <div id="opening-lbl" class="opening-line">Opening: waiting for Chess.com / Lichess board</div>
+          <span id="opening-tag-pill" class="opening-tag-pill">OPENING</span>
         </div>
 
         <div class="panel">
@@ -216,10 +207,10 @@
 
         <div class="panel mode-info">
           CLAUDE 7 ENGINE • King-Sac Search Extension + Fixed History + Rapid Instant (~200ms)<br>
-          INSTANT / BLITZ / DEEP • high-NPS iterative deepening with +200-300 Elo calibrated tiers<br>
-          PREMOVE • classifies Forced Mate, Recaptures, Forced Responses &amp; Safe Opening Lines<br>
-          LIVE BAR &amp; REVIEW • strictly Stockfish / Lichess Cloud verified (zero local fallback)<br>
-          BOOK • 221 named opening lines incl. Witty Alien Gambit (7.Bc4+ / 8.Qd3+), Martian &amp; Danish gambits
+          INSTANT / BLITZ / DEEP • high-NPS iterative deepening with calibrated Elo tiers<br>
+          PREMOVE • selective Recaptures, Safe Captures, Development, Strategic Moves &amp; Forced Mate<br>
+          BOARD EVAL BAR &amp; REVIEW • vertical Lichess-style Stockfish bar + queued Stockfish / Lichess Cloud review<br>
+          BOOK • randomized per-game opening selection (Alien Gambit / Caro-Kann defaults + variety)
         </div>
       </section>
     </main>

@@ -71,11 +71,7 @@
     modeBtn: $("mode-btn"),
     autoBtn: $("auto-btn"),
     openingLbl: $("opening-lbl"),
-    evalSrcBadge: $("eval-src-badge"),
-    winPctLbl: $("win-pct-lbl"),
-    evalText: $("eval-text"),
-    evalFill: $("eval-fill"),
-    evalMarker: $("eval-marker"),
+    openingTagPill: $("opening-tag-pill"),
     bestBadge: $("best-badge"),
     bestBadgeTxt: $("best-badge-txt"),
     bestMoveTxt: $("best-move-txt"),
@@ -336,20 +332,8 @@
     els.autoplayControls.classList.toggle("disabled", !cfg.autoplayEnabled);
   }
 
-  function renderEvalBar(whiteScore, sourceTag) {
-    if (els.evalSrcBadge && sourceTag) {
-      els.evalSrcBadge.textContent = sourceTag;
-      const isSf = /stockfish|lichess|sf/i.test(sourceTag);
-      els.evalSrcBadge.style.background = isSf ? "#1C4838" : "#26304C";
-      els.evalSrcBadge.style.color = isSf ? "#4AC688" : "#7AA2F7";
-    }
-    const clampedScore = Math.max(-1100, Math.min(1100, Number(whiteScore) || 0));
-    const ratio = Math.max(0.05, Math.min(0.95, 0.5 + clampedScore / 2200));
-    els.evalFill.style.width = `${(ratio * 100).toFixed(1)}%`;
-    els.evalMarker.style.left = `${((1 - ratio) * 100).toFixed(1)}%`;
-    els.evalText.textContent = formatScore(whiteScore || 0);
-    const wPct = Math.round(winPct(whiteScore || 0));
-    els.winPctLbl.textContent = `W ${wPct}% | B ${100 - wPct}%`;
+  function renderEvalBar() {
+    // Live evaluation bar is rendered vertically beside the chessboard.
   }
 
   function renderRemoteUI(resp) {
@@ -369,7 +353,20 @@
     }
 
     const ui = resp.ui || {};
-    els.openingLbl.textContent = "Opening: " + (ui.opening || "waiting for Chess.com / Lichess board");
+    const openText = ui.opening || "waiting for Chess.com / Lichess board";
+    els.openingLbl.textContent = "Opening: " + openText;
+    if (els.openingTagPill) {
+      const idle = /waiting|starting position|unclassified/i.test(openText);
+      if (idle) {
+        els.openingTagPill.style.display = "none";
+      } else {
+        const isG = typeof ui.isGambit === "boolean" ? ui.isGambit : /gambit|fried liver|traxler|marshall attack/i.test(openText);
+        els.openingTagPill.style.display = "inline-flex";
+        els.openingTagPill.textContent = isG ? "GAMBIT" : "OPENING";
+        els.openingTagPill.style.background = isG ? "#D97757" : "#26304C";
+        els.openingTagPill.style.color = isG ? "#100E12" : "#7AA2F7";
+      }
+    }
 
     if (ui.statusText) {
       setFooterStatus(ui.statusText, ui.statusColor || "#A8A199");
@@ -625,7 +622,7 @@
         if (!next) {
           savePatchLocal({ premoveEnabled: false }, "Smart Premoves disabled.");
         } else {
-          savePatchLocal({ premoveEnabled: true }, "Smart Premoves ON — verified Forced Mates, Recaptures, Forced Replies & Book lines.");
+          savePatchLocal({ premoveEnabled: true }, "Smart Premoves ON — selective Recaptures, Safe Captures, Development & Strategic moves.");
         }
       },
       cycleFairPlay: () => {

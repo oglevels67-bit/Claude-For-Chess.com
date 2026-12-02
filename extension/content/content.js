@@ -51,12 +51,17 @@
   let cfg = Object.assign({}, DEFAULT_SETTINGS);
   let lastSnap = null;
   let lastSessionId = "";
+  let lastBoardEl = null;
+  let lastUci0 = "";
+  let lastOver = false;
   let lastFen = "";
   let lastPly = -1;
   let lastAutoSig = "";
   let lastRectSig = "";
   let lastNativePremove = false;
   let activeTab = "Analyze";
+  let gameOpeningPlan = Core.generateOpeningPlan(cfg.selectedSide, cfg.style);
+  let currentOpeningInfo = { name: "waiting for Chess.com / Lichess board", isGambit: false, openingTag: null };
 
   // Deterministic Move Decision State (arrows ONLY update on committed decisions)
   let committedAnalysis = null; // { fen, turn, candidates, previewIndex, info, committed: true }
@@ -79,15 +84,25 @@
   let autoplayKey = "";
 
   let stockfishBarSerial = 0;
+  let lastSfEval = { fen: "", whiteCp: null, sourceLabel: "STOCKFISH", pending: false, unavailable: false };
+  const inFlightCloudFens = new Map();
+  const MAX_LRU_CACHE = 800;
 
   // Live & Post-Game Review state
   let liveReviewState = {
     lastEvaluatedPly: 0,
     recs: [],
     lastAnimatedPly: 0,
-    inFlightPly: 0,
     evalCache: new Map(), // `${fen}|${pref}` -> { d0, secondWhiteCp, backendLabel }
     localRawCache: new Map(), // fen -> { primary, secondWhiteCp }
+  };
+
+  let liveQueueState = {
+    gen: 0,
+    active: 0,
+    maxConcurrent: 2,
+    queued: new Map(), // ply -> { ply, ucis, sans, startFen, priority }
+    inFlight: new Set(), // ply
   };
 
   let reviewToken = 0;
@@ -117,10 +132,24 @@
     if (gameLog.length > 600) gameLog.shift();
   }
 
+  function normalizeCfgJson(obj) {
+    try {
+      const keys = Object.keys(obj || {}).sort();
+      const out = {};
+      for (const k of keys) out[k] = obj[k];
+      return JSON.stringify(out);
+    } catch (_) {
+      return "";
+    }
+  }
+
+  let lastSavedCfgJson = normalizeCfgJson(cfg);
+
   function saveSettings(patch) {
     cfg = Object.assign({}, cfg, patch || {});
     Core.FairPlay.mode = cfg.fairPlay;
     reviewState.myColor = cfg.selectedSide === "black" ? -1 : 1;
+    lastSavedCfgJson = normalizeCfgJson(cfg);
     try {
       chrome.storage.local.set({ claudeSettings: cfg });
     } catch (_) {}
@@ -161,9 +190,11 @@
           if (msg.type === "progress") {
             if (entry.onProgress) entry.onProgress(msg.data);
           } else if (msg.type === "result") {
+            if (entry.timer) clearTimeout(entry.timer);
             pending.delete(msg.id);
             entry.resolve(msg.data);
           } else if (msg.type === "error") {
+            if (entry.timer) clearTimeout(entry.timer);
             pending.delete(msg.id);
             entry.reject(new Error(msg.error || "Worker error"));
           }
@@ -177,6 +208,7 @@
           worker = null;
           if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} blobUrl = null; }
           for (const entry of entries) {
+            if (entry.timer) clearTimeout(entry.timer);
             runDirectFallback(entry.id, entry.type, entry.payload, entry.onProgress).then(entry.resolve, entry.reject);
           }
         };
@@ -227,17 +259,34 @@
       });
     }
 
-    function call(type, payload, onProgress) {
+    function call(type, payload, onProgress, timeoutMs) {
       const id = nextId++;
       const w = initWorker();
       if (!w || workerBroken) {
         return { id, promise: runDirectFallback(id, type, payload, onProgress) };
       }
       const promise = new Promise((resolve, reject) => {
-        pending.set(id, { id, resolve, reject, onProgress, type, payload });
+        const effectiveTimeout = typeof timeoutMs === "number"
+          ? timeoutMs
+          : (type === "analyze" ? 19000 : (type === "revalidate" || type === "reviewLocal" ? 8000 : 0));
+        let timer = null;
+        if (effectiveTimeout > 0) {
+          timer = setTimeout(() => {
+            const entry = pending.get(id);
+            if (!entry) return;
+            pending.delete(id);
+            workerBroken = true;
+            try { if (worker) worker.terminate(); } catch (_) {}
+            worker = null;
+            if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} blobUrl = null; }
+            runDirectFallback(id, type, payload, onProgress).then(resolve, reject);
+          }, effectiveTimeout);
+        }
+        pending.set(id, { id, resolve, reject, onProgress, type, payload, timer });
         try {
           w.postMessage({ id, type, payload });
         } catch (_) {
+          if (timer) clearTimeout(timer);
           pending.delete(id);
           workerBroken = true;
           runDirectFallback(id, type, payload, onProgress).then(resolve, reject);
@@ -246,8 +295,8 @@
       return { id, promise };
     }
 
-    function request(type, payload, onProgress) {
-      return call(type, payload, onProgress).promise;
+    function request(type, payload, onProgress, timeoutMs) {
+      return call(type, payload, onProgress, timeoutMs).promise;
     }
 
     function cancelBatch(batchId) {
@@ -323,10 +372,31 @@
     return null;
   }
 
+  function lruGet(map, key) {
+    if (!map.has(key)) return undefined;
+    const val = map.get(key);
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  function lruSet(map, key, val, limit = MAX_LRU_CACHE) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
   async function evaluateFenCloud(fen, sourcePref) {
     const cacheKey = `${fen}|${sourcePref}`;
-    if (liveReviewState.evalCache.has(cacheKey)) {
-      return liveReviewState.evalCache.get(cacheKey);
+    const cached = lruGet(liveReviewState.evalCache, cacheKey);
+    if (cached) return cached;
+
+    if (inFlightCloudFens.has(cacheKey)) {
+      return inFlightCloudFens.get(cacheKey);
     }
 
     const tryBackend = async (backend) => {
@@ -337,16 +407,24 @@
       return parseCloudPayload(r);
     };
 
-    let result = null;
-    if (sourcePref === "Stockfish") result = await tryBackend("stockfish");
-    else if (sourcePref === "Lichess") result = await tryBackend("lichess");
-    else result = await tryBackend("auto");
+    const reqPromise = (async () => {
+      let result = null;
+      if (sourcePref === "Stockfish") result = await tryBackend("stockfish");
+      else if (sourcePref === "Lichess") result = await tryBackend("lichess");
+      else result = await tryBackend("auto");
 
-    if (result) {
-      if (liveReviewState.evalCache.size > 400) liveReviewState.evalCache.clear();
-      liveReviewState.evalCache.set(cacheKey, result);
+      if (result) {
+        lruSet(liveReviewState.evalCache, cacheKey, result);
+      }
+      return result;
+    })();
+
+    inFlightCloudFens.set(cacheKey, reqPromise);
+    try {
+      return await reqPromise;
+    } finally {
+      inFlightCloudFens.delete(cacheKey);
     }
-    return result;
   }
 
   // Strictly Stockfish / Lichess Cloud ONLY — zero fallback to Claude Local heuristics
@@ -358,15 +436,20 @@
   async function updateLiveStockfishBar(fen) {
     if (!fen || !cfg.enabled) return;
     const mySerial = ++stockfishBarSerial;
-    HUD.setStockfishEval({ fen, pending: true, unavailable: false });
+    lastSfEval = { fen, whiteCp: lastSfEval.whiteCp, sourceLabel: lastSfEval.sourceLabel || "STOCKFISH", pending: true, unavailable: false };
+    HUD.setStockfishEval(lastSfEval);
+    renderCurrentOverlay(false);
+
     const res = await evaluateFenLiveStockfishOnly(fen);
     if (mySerial !== stockfishBarSerial || !lastSnap || lastSnap.fen !== fen) return;
     if (res && res.d0) {
       const whiteCp = Core.ReviewHelpers.apiDataToWhiteScore(res.d0);
-      HUD.setStockfishEval({ fen, whiteCp, sourceLabel: res.backendLabel, pending: false, unavailable: false });
+      lastSfEval = { fen, whiteCp, sourceLabel: res.backendLabel || "STOCKFISH", pending: false, unavailable: false };
     } else {
-      HUD.setStockfishEval({ fen, whiteCp: null, sourceLabel: "STOCKFISH", pending: false, unavailable: true });
+      lastSfEval = { fen, whiteCp: lastSfEval.whiteCp, sourceLabel: "STOCKFISH", pending: false, unavailable: true };
     }
+    HUD.setStockfishEval(lastSfEval);
+    renderCurrentOverlay(false);
   }
 
   async function evaluateFenForReview(fen, sourcePref, onlyMoves) {
@@ -570,7 +653,10 @@
     ) {
       const topP = ponderPlan.candidates[0];
       const stObjHit = Core.fenToBoardState(targetFen);
-      const actualOpeningHit = stObjHit ? Core.detectOpening(stObjHit.board, cfg.selectedSide, targetFen, snap.ucis) : null;
+      const openInfoHit = stObjHit
+        ? Core.detectOpeningInfo(stObjHit.board, cfg.selectedSide, targetFen, snap.ucis, topP, { gambit: ponderPlan.gambit })
+        : { name: ponderPlan.opening || null, isGambit: false, openingTag: null };
+      if (openInfoHit.name) currentOpeningInfo = openInfoHit;
       committedAnalysis = {
         fen: targetFen,
         turn: snap.turn,
@@ -579,8 +665,10 @@
         info: {
           depth: ponderPlan.depth,
           style: cfg.style,
-          opening: actualOpeningHit || ponderPlan.opening || null,
-          gambit: null,
+          opening: openInfoHit.name || ponderPlan.opening || null,
+          isGambit: openInfoHit.isGambit,
+          openingTag: openInfoHit.openingTag,
+          gambit: openInfoHit.activeGambit,
           ponderHit: true,
         },
         committed: true,
@@ -594,7 +682,7 @@
         thinking: false,
         committed: true,
       });
-      if (committedAnalysis.info.opening) HUD.setOpening(committedAnalysis.info.opening);
+      if (committedAnalysis.info.opening) HUD.setOpening(committedAnalysis.info.opening, committedAnalysis.info.isGambit);
       HUD.setStatus(`FINALIZED (Ponder Hit): ${topP.san} (${topP.display}) • Depth ${ponderPlan.depth}`, Core.THEME.success);
       addLog("FINALIZED", `Ply ${targetPly} (${cfg.selectedSide}): ${topP.san} [${topP.uci}] (Ponder Hit D${ponderPlan.depth})`);
       renderCurrentOverlay(false);
@@ -621,6 +709,7 @@
         myClock,
         ply: targetPly,
         ucis: snap.ucis || [],
+        openingPlan: gameOpeningPlan,
         useBook: true,
         alienGambits: true,
       }, (snapProg) => {
@@ -638,9 +727,12 @@
 
       // Strictly discard stale search completions from older FENs or superseded requests
       if (mySerial !== analyzeSerial) return;
-      if (!lastSnap || lastSnap.fen !== targetFen) return;
-
       calculatingState.active = false;
+      if (!lastSnap || lastSnap.fen !== targetFen) {
+        HUD.setCalculatingState({ calculating: false });
+        return;
+      }
+
       if (!res || res.error) {
         HUD.setCalculatingState({ calculating: false });
         HUD.setStatus(res && res.error ? res.error : "Analysis error", Core.THEME.danger);
@@ -667,7 +759,14 @@
         committed: true,
       });
       if (res.threats) HUD.updateThreats(res.threats, cfg.selectedSide);
-      if (res.info && res.info.opening) HUD.setOpening(res.info.opening);
+      if (res.info && res.info.opening) {
+        currentOpeningInfo = {
+          name: res.info.opening,
+          isGambit: !!res.info.isGambit,
+          openingTag: res.info.openingTag || null,
+        };
+        HUD.setOpening(res.info.opening, !!res.info.isGambit);
+      }
 
       const top = committedAnalysis.candidates[0];
       const info = committedAnalysis.info;
@@ -704,12 +803,17 @@
       const res = await workerClient.request("ponder", {
         fenOpponentTurn,
         selectedSide: cfg.selectedSide,
-        options: { style: cfg.style, requireMultiPV: cfg.multiArrowEnabled },
+        options: {
+          style: cfg.style,
+          openingPlan: gameOpeningPlan,
+          requireMultiPV: cfg.multiArrowEnabled,
+        },
       });
       if (myPonder !== ponderSerial || !res || res.preempted) return;
       if (!lastSnap || lastSnap.fen !== fenOpponentTurn || lastSnap.turn === cfg.selectedSide || lastSnap.over) return;
 
-      ponderState.plans = Object.assign({}, ponderState.plans, res.plans || {});
+      // Replace plans cleanly with current turn's verified branch plans (bounded memory)
+      ponderState.plans = res.plans || {};
       const pm = (cfg.premoveEnabled && res.premove)
         ? Object.assign({}, res.premove, { originFen: fenOpponentTurn })
         : null;
@@ -724,8 +828,15 @@
 
   async function handleArrivalPremove(snap, queuedPremove) {
     const myPmSerial = ++premoveSerial;
-    const uci = queuedPremove.uci;
+    const uci = queuedPremove && queuedPremove.uci;
     const targetFen = snap.fen;
+    if (!uci || !queuedPremove.originFen || queuedPremove.originFen === targetFen) {
+      if (cfg.autoAnalyze && lastSnap && lastSnap.fen === targetFen && lastSnap.turn === cfg.selectedSide && !lastSnap.over) {
+        lastAutoSig = `${snap.fen}|${cfg.engineMode}|${cfg.style}|${cfg.eloSkill}|${cfg.fairPlay}|${cfg.allowGambitsAnyStyle}|${cfg.bestMoveOnly}|${cfg.selectedSide}`;
+        runAnalysis(false);
+      }
+      return;
+    }
 
     const fallbackToAnalysis = () => {
       if (cfg.autoAnalyze && lastSnap && lastSnap.fen === targetFen && lastSnap.turn === cfg.selectedSide && !lastSnap.over) {
@@ -799,7 +910,7 @@
       HUD.setStatus(res.message, color);
       addLog("PREMOVE", res.message);
 
-      if ((res.status === "safe" || (isBullet && res.status === "caution")) && canExecutePremove) {
+      if (res.status === "safe" && canExecutePremove) {
         const fresh = Adapter.getSnapshot(cfg.sideMode === "manual" ? cfg.selectedSide : null) || lastSnap;
         if (fresh && fresh.fen === targetFen && fresh.turn === cfg.selectedSide && !fresh.over && !fresh.dragging) {
           const san = C1.moveToSan(targetFen, normUci) || normUci;
@@ -824,71 +935,115 @@
   // ==========================================================================
   // Live Review & Optimized Game Review Pipelines
   // ==========================================================================
-  async function runLiveReviewForPly(snap, ply) {
-    if (!cfg.liveReviewEnabled || !snap || !snap.ucis || snap.ucis.length < ply || ply <= 0) return;
-    if (liveReviewState.inFlightPly === ply) return;
-    liveReviewState.inFlightPly = ply;
-
-    const ucis = snap.ucis.slice(0, ply);
-    const sans = snap.sans.slice(0, ply);
-    const built = Core.ReviewHelpers.buildPositions(snap.startFen, ucis, sans);
-    if (!built || built.fens.length <= ply) {
-      liveReviewState.inFlightPly = 0;
-      return;
-    }
-
-    const fenBefore = built.fens[ply - 1];
-    const fenAfter = built.fens[ply];
-    const legalBefore = built.legalCounts[ply - 1] || 0;
-    const legalAfter = built.legalCounts[ply] || 0;
-    const uci = ucis[ply - 1];
-    const san = built.sans[ply - 1] || uci;
-    const prevRec = ply >= 2 ? liveReviewState.recs[ply - 2] : null;
-
-    HUD.updateLiveReviewStrip(true, null, `Stockfish evaluating ${san}...`);
-
-    try {
-      const beforeRes = legalBefore > 1 ? await evaluateFenLiveStockfishOnly(fenBefore) : null;
-      const afterRes = (legalBefore > 1 && legalAfter > 0) ? await evaluateFenLiveStockfishOnly(fenAfter) : null;
-
-      if ((legalBefore > 1 && !beforeRes) || (legalBefore > 1 && legalAfter > 0 && !afterRes)) {
-        HUD.updateLiveReviewStrip(true, null, `Live Review: Stockfish unavailable for ${san}`);
-        addLog("LIVE REVIEW", `Skipped ${san} — Stockfish/Lichess unavailable (no local fallback).`);
-        return;
+  function drainLiveReviewQueue() {
+    if (!cfg.liveReviewEnabled || !cfg.enabled) return;
+    while (liveQueueState.active < liveQueueState.maxConcurrent && liveQueueState.queued.size > 0) {
+      let bestJob = null;
+      for (const job of liveQueueState.queued.values()) {
+        if (!bestJob || job.priority > bestJob.priority) bestJob = job;
       }
+      if (!bestJob) break;
+      liveQueueState.queued.delete(bestJob.ply);
+      liveQueueState.inFlight.add(bestJob.ply);
+      liveQueueState.active++;
+      const myGen = liveQueueState.gen;
 
-      const rec = Core.ReviewHelpers.classifyPlyWithEvalData({
-        ply,
-        uci,
-        fenBefore,
-        fenAfter,
-        legalBefore,
-        legalAfter,
-        prevRec,
-        san,
-        d0: beforeRes && beforeRes.d0,
-        d1: afterRes ? afterRes.d0 : null,
-        secondWhiteCp: beforeRes ? beforeRes.secondWhiteCp : null,
-        backendLabel: (beforeRes && beforeRes.backendLabel) || "Stockfish API",
+      (async (item) => {
+        try {
+          if (myGen !== liveQueueState.gen || !cfg.liveReviewEnabled || !cfg.enabled) return;
+          const built = Core.ReviewHelpers.buildPositions(item.startFen, item.ucis, item.sans);
+          if (!built || built.fens.length <= item.ply) return;
+
+          const ply = item.ply;
+          const fenBefore = built.fens[ply - 1];
+          const fenAfter = built.fens[ply];
+          const legalBefore = built.legalCounts[ply - 1] || 0;
+          const legalAfter = built.legalCounts[ply] || 0;
+          const uci = item.ucis[ply - 1];
+          const san = built.sans[ply - 1] || uci;
+          const prevRec = ply >= 2 ? liveReviewState.recs[ply - 2] : null;
+
+          if (item.isLatest) {
+            HUD.updateLiveReviewStrip(true, null, `Stockfish evaluating ${san}...`);
+          }
+
+          const [beforeRes, afterRes] = await Promise.all([
+            legalBefore > 1 ? evaluateFenLiveStockfishOnly(fenBefore) : Promise.resolve(null),
+            (legalBefore > 1 && legalAfter > 0) ? evaluateFenLiveStockfishOnly(fenAfter) : Promise.resolve(null),
+          ]);
+
+          if (myGen !== liveQueueState.gen) return;
+          if ((legalBefore > 1 && !beforeRes) || (legalBefore > 1 && legalAfter > 0 && !afterRes)) {
+            if (item.isLatest) {
+              HUD.updateLiveReviewStrip(true, null, `Live Review: Stockfish unavailable for ${san}`);
+            }
+            addLog("LIVE REVIEW", `Skipped ${san} — Stockfish/Lichess unavailable (no local fallback).`);
+            return;
+          }
+
+          const rec = Core.ReviewHelpers.classifyPlyWithEvalData({
+            ply,
+            uci,
+            fenBefore,
+            fenAfter,
+            legalBefore,
+            legalAfter,
+            prevRec,
+            san,
+            d0: beforeRes && beforeRes.d0,
+            d1: afterRes ? afterRes.d0 : null,
+            secondWhiteCp: beforeRes ? beforeRes.secondWhiteCp : null,
+            backendLabel: (beforeRes && beforeRes.backendLabel) || "Stockfish API",
+          });
+
+          if (rec) {
+            liveReviewState.recs[ply - 1] = rec;
+            liveReviewState.lastEvaluatedPly = Math.max(liveReviewState.lastEvaluatedPly, ply);
+            const clsStyle = Core.CLS_STYLES[rec.cls];
+            const mNum = Math.floor((ply + 1) / 2);
+            const prefix = ply % 2 === 1 ? `${mNum}. ` : `${mNum}... `;
+            const txt = `${prefix}${rec.san} • ${clsStyle ? clsStyle.label : rec.cls} (${Core.ReviewHelpers.formatWhiteEval(rec.evalAfter)}) [${rec.source}]`;
+            if (item.isLatest || ply >= (lastSnap ? lastSnap.ply : 0)) {
+              HUD.updateLiveReviewStrip(true, rec, txt);
+            }
+            addLog("LIVE REVIEW", txt);
+
+            if (lastSnap && ply === lastSnap.ply) {
+              const isNewAnim = ply > liveReviewState.lastAnimatedPly && (rec.cls === "great" || rec.cls === "brilliant");
+              if (isNewAnim) liveReviewState.lastAnimatedPly = ply;
+              renderCurrentOverlay(isNewAnim);
+            }
+          }
+        } finally {
+          liveQueueState.inFlight.delete(item.ply);
+          liveQueueState.active = Math.max(0, liveQueueState.active - 1);
+          if (myGen === liveQueueState.gen && liveQueueState.queued.size > 0) {
+            setTimeout(drainLiveReviewQueue, 0);
+          }
+        }
+      })(bestJob);
+    }
+  }
+
+  function enqueueLiveReview(snap) {
+    if (!cfg.liveReviewEnabled || !cfg.enabled || !snap || !snap.ucis || snap.ply <= 0) return;
+    const total = Math.min(snap.ply, snap.ucis.length);
+    for (let p = 1; p <= total; p++) {
+      if (liveReviewState.recs[p - 1] && liveReviewState.recs[p - 1].uci === snap.ucis[p - 1]) continue;
+      if (liveQueueState.inFlight.has(p)) continue;
+      const sanText = (snap.sans && snap.sans[p - 1]) || "";
+      const isTactical = /[x+#=]/.test(sanText);
+      const priority = (p === total ? 10000 : 0) + (isTactical ? 500 : 0) + p;
+      liveQueueState.queued.set(p, {
+        ply: p,
+        ucis: snap.ucis.slice(0, p),
+        sans: (snap.sans || []).slice(0, p),
+        startFen: snap.startFen || Core.STD_START_FEN,
+        isLatest: p === total,
+        priority,
       });
-
-      if (rec) {
-        liveReviewState.recs[ply - 1] = rec;
-        liveReviewState.lastEvaluatedPly = Math.max(liveReviewState.lastEvaluatedPly, ply);
-        const clsStyle = Core.CLS_STYLES[rec.cls];
-        const mNum = Math.floor((ply + 1) / 2);
-        const prefix = ply % 2 === 1 ? `${mNum}. ` : `${mNum}... `;
-        const txt = `${prefix}${rec.san} • ${clsStyle ? clsStyle.label : rec.cls} (${Core.ReviewHelpers.formatWhiteEval(rec.evalAfter)}) [${rec.source}]`;
-        HUD.updateLiveReviewStrip(true, rec, txt);
-        addLog("LIVE REVIEW", txt);
-
-        const isNewAnim = ply > liveReviewState.lastAnimatedPly && (rec.cls === "great" || rec.cls === "brilliant");
-        if (isNewAnim) liveReviewState.lastAnimatedPly = ply;
-        renderCurrentOverlay(isNewAnim);
-      }
-    } finally {
-      if (liveReviewState.inFlightPly === ply) liveReviewState.inFlightPly = 0;
     }
+    drainLiveReviewQueue();
   }
 
   function stopActiveReview(statusMsg) {
@@ -1144,6 +1299,13 @@
         toSq: mvUci ? mvUci.slice(2, 4) : null,
         rec,
       });
+      Overlay.renderEvalBar({
+        rect: lastSnap.rect,
+        flipped: lastSnap.flipped,
+        whiteCp: rec && typeof rec.evalAfter === "number" ? rec.evalAfter : 0,
+        visible: true,
+        sourceLabel: (rec && rec.source) || "SF",
+      });
       return;
     }
 
@@ -1151,7 +1313,9 @@
     const isCommittedMatch = !!(committedAnalysis && committedAnalysis.committed && committedAnalysis.fen === lastSnap.fen);
     const candidates = isCommittedMatch ? committedAnalysis.candidates : [];
     const previewIndex = isCommittedMatch ? (committedAnalysis.previewIndex || 0) : 0;
-    const openingTag = isCommittedMatch && committedAnalysis.info ? committedAnalysis.info.openingTag : null;
+    const openingTag = (isCommittedMatch && committedAnalysis.info && committedAnalysis.info.openingTag)
+      ? committedAnalysis.info.openingTag
+      : (currentOpeningInfo && currentOpeningInfo.openingTag ? currentOpeningInfo.openingTag : null);
 
     const activePm = (!lastSnap.over && lastSnap.viewPly === null && lastSnap.turn !== cfg.selectedSide && !lastSnap.nativePremove && cfg.enabled && cfg.premoveEnabled)
       ? (ponderState.activePremove || ponderState.premove)
@@ -1176,32 +1340,65 @@
       liveRec,
       animateNew: !!animateNew,
     });
+
+    const sfForFen = lastSfEval && lastSfEval.fen === lastSnap.fen ? lastSfEval : null;
+    const evalCp = (sfForFen && typeof sfForFen.whiteCp === "number")
+      ? sfForFen.whiteCp
+      : (liveRec && typeof liveRec.evalAfter === "number"
+        ? liveRec.evalAfter
+        : (typeof lastSfEval.whiteCp === "number" ? lastSfEval.whiteCp : 0));
+    Overlay.renderEvalBar({
+      rect: lastSnap.rect,
+      flipped: lastSnap.flipped,
+      whiteCp: evalCp,
+      visible: true,
+      sourceLabel: (sfForFen && sfForFen.sourceLabel) || lastSfEval.sourceLabel || "SF",
+      pending: !!(sfForFen && sfForFen.pending),
+      unavailable: !!(sfForFen && sfForFen.unavailable),
+    });
   }
 
   // ==========================================================================
-  // Game Reset & 80ms DOM Poll Loop
+  // Game Reset & 55ms DOM Poll Loop
   // ==========================================================================
   function resetForNewGame(snap, reason) {
     cancelAutoplay();
     analyzeSerial++;
     ponderSerial++;
     premoveSerial++;
+    stockfishBarSerial++;
     lastAutoSig = "";
     committedAnalysis = null;
     calculatingState = { active: false, fen: "", depth: 0, serial: analyzeSerial };
     ponderState = { fenRequested: "", plans: {}, premove: null, activePremove: null };
     executionLock = { active: false, fen: "", ply: -1, uci: "", untilMs: 0 };
     submittedMoveKeys.clear();
+    if (Adapter && Adapter.resetReplayCache) Adapter.resetReplayCache();
     Overlay.clear();
+
+    // Auto-detect side on every new game so previous game's color never leaks
+    if (snap && snap.myColor) {
+      cfg.sideMode = "auto";
+      cfg.selectedSide = snap.myColor;
+      lastSavedCfgJson = normalizeCfgJson(cfg);
+      try { chrome.storage.local.set({ claudeSettings: cfg }); } catch (_) {}
+    }
+    gameOpeningPlan = Core.generateOpeningPlan(cfg.selectedSide, cfg.style);
+    currentOpeningInfo = { name: "Starting Position", isGambit: false, openingTag: null };
+    lastSfEval = { fen: "", whiteCp: null, sourceLabel: "STOCKFISH", pending: false, unavailable: false };
+
+    liveQueueState.gen++;
+    liveQueueState.queued.clear();
+    liveQueueState.inFlight.clear();
+    liveQueueState.active = 0;
 
     stopActiveReview("Finish or play a game, then press REVIEW GAME.");
     liveReviewState = {
       lastEvaluatedPly: 0,
       recs: [],
       lastAnimatedPly: 0,
-      inFlightPly: 0,
-      evalCache: new Map(),
-      localRawCache: new Map(),
+      evalCache: liveReviewState.evalCache,
+      localRawCache: liveReviewState.localRawCache,
     };
     reviewState = {
       reviewing: false,
@@ -1218,11 +1415,13 @@
     };
 
     workerClient.request("clearHash", {}).catch(() => {});
+    HUD.syncSettingsUI(cfg);
+    HUD.setOpening("Starting Position", false);
     HUD.setCalculatingState({ calculating: false });
     HUD.updateCandidates({ candidates: [], previewIndex: 0, selectedSide: cfg.selectedSide, info: {}, thinking: false, committed: false });
     HUD.updateLiveReviewStrip(cfg.liveReviewEnabled, null, "Live Review: waiting for moves...");
     HUD.updateReviewUI(reviewState);
-    if (reason) addLog("SESSION", reason);
+    if (reason) addLog("SESSION", `${reason} • plan=${gameOpeningPlan}`);
   }
 
   function pollTick() {
@@ -1233,7 +1432,7 @@
         lastSnap = null;
         committedAnalysis = null;
         Overlay.clear();
-        HUD.setOpening("waiting for Chess.com / Lichess board");
+        HUD.setOpening("waiting for Chess.com / Lichess board", false);
       }
       return;
     }
@@ -1245,24 +1444,46 @@
 
     const rectSig = `${Math.round(snap.rect.left)}:${Math.round(snap.rect.top)}:${Math.round(snap.rect.width)}:${snap.flipped}`;
     const sessionChanged = snap.sessionId !== lastSessionId;
+    const boardChanged = lastBoardEl !== null && snap.boardEl !== lastBoardEl;
+    const curUci0 = snap.ucis && snap.ucis[0] ? snap.ucis[0] : "";
+    const firstMoveChanged = lastPly >= 1 && snap.ply >= 1 && lastUci0 && curUci0 && curUci0 !== lastUci0;
+    const overCleared = lastOver && !snap.over;
     const isStartPlacement = snap.pieceCount >= 30 && snap.placement === "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
-    const gameRestarted = lastPly > 2 && snap.ply <= 1 && isStartPlacement;
+    const gameRestarted =
+      (lastPly > 0 && snap.ply === 0 && isStartPlacement) ||
+      (lastPly > 1 && snap.ply <= 1 && snap.viewPly === null) ||
+      firstMoveChanged ||
+      overCleared;
     const nativePremoveChanged = snap.nativePremove !== lastNativePremove;
     lastNativePremove = snap.nativePremove;
 
     lastSnap = snap;
 
-    if (cfg.sideMode === "auto" && cfg.selectedSide !== snap.myColor) {
-      cfg.selectedSide = snap.myColor;
-      reviewState.myColor = cfg.selectedSide === "black" ? -1 : 1;
-      HUD.syncSettingsUI(cfg);
-    }
-
-    if (sessionChanged || gameRestarted) {
+    if (sessionChanged || boardChanged || gameRestarted) {
       lastSessionId = snap.sessionId;
+      lastBoardEl = snap.boardEl;
+      lastUci0 = curUci0;
+      lastOver = !!snap.over;
       lastFen = "";
       lastPly = snap.ply;
-      resetForNewGame(snap, `Detected ${snap.site} session (${snap.myColor})`);
+      resetForNewGame(snap, `Detected ${snap.site} game (${snap.myColor})`);
+    } else {
+      lastUci0 = curUci0 || lastUci0;
+      lastOver = !!snap.over;
+      // Early-ply side-orientation sync before moves progress
+      if (cfg.sideMode === "auto" && cfg.selectedSide !== snap.myColor) {
+        cfg.selectedSide = snap.myColor;
+        reviewState.myColor = cfg.selectedSide === "black" ? -1 : 1;
+        gameOpeningPlan = Core.generateOpeningPlan(cfg.selectedSide, cfg.style);
+        ponderState = { fenRequested: "", plans: {}, premove: null, activePremove: null };
+        committedAnalysis = null;
+        analyzeSerial++;
+        calculatingState.active = false;
+        lastAutoSig = "";
+        HUD.setCalculatingState({ calculating: false });
+        HUD.syncSettingsUI(cfg);
+        addLog("SESSION", `Auto-synced playing color to ${cfg.selectedSide.toUpperCase()} • plan=${gameOpeningPlan}`);
+      }
     }
 
     // Immediately clear any stale board overlay the moment user places a native premove on opponent turn
@@ -1286,7 +1507,6 @@
       calculatingState.active = false;
       HUD.setCalculatingState({ calculating: false });
       HUD.updateCandidates({ candidates: [], previewIndex: 0, selectedSide: cfg.selectedSide, info: {}, thinking: false, committed: false });
-      Overlay.clear();
 
       // Sync review move buffers while playing
       if (!reviewState.reviewing && snap.ucis && snap.ucis.length > 0) {
@@ -1298,7 +1518,8 @@
       // Opening & Threats update once per new FEN (using actual played moves)
       const stateObj = Core.fenToBoardState(snap.fen);
       if (stateObj) {
-        HUD.setOpening(Core.detectOpening(stateObj.board, cfg.selectedSide, snap.fen, snap.ucis));
+        currentOpeningInfo = Core.detectOpeningInfo(stateObj.board, cfg.selectedSide, snap.fen, snap.ucis, null, null);
+        HUD.setOpening(currentOpeningInfo.name, currentOpeningInfo.isGambit);
         HUD.updateThreats(Core.scanThreats(stateObj.board, cfg.selectedSide, stateObj), cfg.selectedSide);
       }
 
@@ -1306,8 +1527,8 @@
       if (cfg.enabled) {
         updateLiveStockfishBar(snap.fen);
       }
-      if (cfg.enabled && cfg.liveReviewEnabled && snap.ply >= 1 && snap.ply > liveReviewState.lastEvaluatedPly) {
-        runLiveReviewForPly(snap, snap.ply);
+      if (cfg.enabled && cfg.liveReviewEnabled && snap.ply >= 1) {
+        enqueueLiveReview(snap);
       }
 
       // Opponent turn -> clear previous queued premove from older turn and ponder; My turn -> preempt ponder & execute queued premove
@@ -1409,6 +1630,7 @@
         lastAutoSig = "";
         ponderState.premove = null;
         ponderState.activePremove = null;
+        gameOpeningPlan = Core.generateOpeningPlan(nextSide, cfg.style);
         saveSettings({ sideMode: "manual", selectedSide: nextSide });
         HUD.setStatus(`Playing color set to ${nextSide.toUpperCase()}.`, Core.THEME.accent2);
       },
@@ -1421,6 +1643,7 @@
       onCycleStyle: () => {
         const nextStyle = cycleFrom(STYLES_ORDER, cfg.style);
         lastAutoSig = "";
+        gameOpeningPlan = Core.generateOpeningPlan(cfg.selectedSide, nextStyle);
         saveSettings({ style: nextStyle });
         const desc = (C1.STYLE_INFO && C1.STYLE_INFO[nextStyle]) || nextStyle;
         HUD.setStatus(`Style: ${nextStyle} — ${desc}`, Core.THEME.accent);
@@ -1465,7 +1688,7 @@
           ponderState.fenRequested = "";
           saveSettings({ premoveEnabled: true });
           HUD.setStatus(
-            "Smart Premoves ON — verified Forced Mates, Recaptures, Forced Replies & Book lines.",
+            "Smart Premoves ON — selective Recaptures, Safe Captures, Development & Strategic moves.",
             Core.THEME.success
           );
         }
@@ -1539,8 +1762,12 @@
 
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area === "local" && changes.claudeSettings && changes.claudeSettings.newValue) {
+          const incoming = Object.assign({}, DEFAULT_SETTINGS, changes.claudeSettings.newValue);
+          const incomingJson = normalizeCfgJson(incoming);
+          if (incomingJson && incomingJson === lastSavedCfgJson) return;
+          lastSavedCfgJson = incomingJson;
           const prevHud = cfg.hudVisible;
-          cfg = Object.assign({}, DEFAULT_SETTINGS, changes.claudeSettings.newValue);
+          cfg = incoming;
           Core.FairPlay.mode = cfg.fairPlay;
           reviewState.myColor = cfg.selectedSide === "black" ? -1 : 1;
           HUD.syncSettingsUI(cfg);

@@ -2391,7 +2391,7 @@
     return set;
   }
 
-  function pickBookMove(rootMoves, styleNameIn, alienAlways, gambitsAnyStyle) {
+  function pickBookMove(rootMoves, styleNameIn, alienAlways, gambitsAnyStyle, openingPlan) {
     const { BOOK } = getBookData();
     const entry = BOOK[h1 + "_" + h2];
     if (!entry) return null;
@@ -2401,8 +2401,14 @@
       legal[moveToUci(rootMoves[i])] = rootMoves[i];
     }
     const st = STYLE_PARAMS[styleNameIn] || STYLE_PARAMS.Normal;
+    const plan = typeof openingPlan === "string" ? openingPlan : "";
     let bestMove = null, bestScore = -100, bestGambit = false, bestUci = null, bestAlien = false;
     let opportunity = null, oppWeight = -1;
+
+    // Position-aware plan preferences
+    const isStart = !!(legal.e2e4 && legal.d2d4 && legal.c2c4);
+    const isAfterE4 = !!(legal.e7e5 && legal.c7c5 && legal.c7c6 && legal.e7e6);
+    const isAfterD4 = !!(legal.d7d5 && legal.g8f6 && legal.e7e5);
 
     for (let i = 0; i < entry.length; i++) {
       const e = entry[i];
@@ -2413,8 +2419,47 @@
         let sc = weight * 2;
         if (tags[st.arch]) sc += 3;
         if (tags[styleNameIn]) sc += 5;
-        if (styleNameIn === "Alien" && tags.Alien) sc += 8;
-        if (tags.Alien && alienAlways) sc += 14;
+        if (styleNameIn === "Alien" && tags.Alien) sc += 10;
+        if (tags.Alien && alienAlways && (!plan || plan === "alien")) sc += 14;
+
+        // Per-game randomized opening plan bias (never forces illegal or refuted moves)
+        if (plan) {
+          if (isStart) {
+            if (plan === "queens_gambit" || plan === "london") {
+              if (uci === "d2d4") sc += 220;
+              else sc -= 40;
+            } else if (plan === "english") {
+              if (uci === "c2c4" || uci === "g1f3") sc += 220;
+              else sc -= 40;
+            } else if (plan === "alien" || plan === "evans" || plan === "vienna" || plan === "ruy" || plan === "scotch") {
+              if (uci === "e2e4") sc += 200;
+              else sc -= 35;
+            }
+          } else if (isAfterE4) {
+            if (plan === "caro" && uci === "c7c6") sc += 220;
+            else if (plan === "sicilian" && uci === "c7c5") sc += 220;
+            else if (plan === "french" && uci === "e7e6") sc += 220;
+            else if ((plan === "e5" || plan === "stafford") && uci === "e7e5") sc += 220;
+            else if (plan === "scandinavian" && uci === "d7d5") sc += 220;
+            else if (plan === "kid" && (uci === "d7d6" || uci === "g7g6")) sc += 200;
+            else if (plan === "nimzo" && (uci === "e7e6" || uci === "c7c6")) sc += 180;
+          } else if (isAfterD4) {
+            if (plan === "caro" && (uci === "d7d5" || uci === "c7c6")) sc += 200;
+            else if ((plan === "kid" || plan === "nimzo") && uci === "g8f6") sc += 210;
+            else if (plan === "french" && uci === "e7e6") sc += 180;
+          } else {
+            const lname = (lineName || "").toLowerCase();
+            if (plan === "alien" && (tags.Alien || lname.includes("alien") || lname.includes("martian"))) sc += 110;
+            else if (plan === "evans" && (lname.includes("evans") || uci === "b2b4" || uci === "f1c4")) sc += 120;
+            else if (plan === "vienna" && (lname.includes("vienna") || uci === "b1c3" || uci === "f2f4")) sc += 120;
+            else if (plan === "ruy" && uci === "f1b5") sc += 120;
+            else if (plan === "scotch" && (uci === "d2d4" || lname.includes("scotch"))) sc += 120;
+            else if (plan === "queens_gambit" && uci === "c2c4") sc += 120;
+            else if (plan === "london" && uci === "c1f4") sc += 120;
+            else if (plan === "stafford" && (lname.includes("stafford") || uci === "b8c6" || uci === "g8f6")) sc += 120;
+          }
+        }
+
         if (tags.G) {
           if (gambitsAnyStyle !== false) {
             sc += st.gambit >= 120 ? 6 : 3;
@@ -2662,7 +2707,8 @@
         rootMoves,
         styleName,
         opts.alienGambits !== false,
-        opts.allowGambitsAnyStyle !== false
+        opts.allowGambitsAnyStyle !== false,
+        opts.openingPlan || ""
       );
       if (bm) {
         result.gambit = bm.opportunity || null;
@@ -2738,6 +2784,7 @@
           win = rootWindow(ordered, depth, alpha, beta);
           if (!win || !win.entry) break;
           if (win.score <= alpha || win.score >= beta) {
+            if (alpha <= -INF && beta >= INF) break;
             const failEntry = win.entry;
             let failPos = -1;
             for (let oi = 0; oi < ordered.length; oi++) {
@@ -2919,10 +2966,10 @@
         else chosen = { move: bookMove, score: topScore - 10, pv: [bookMove] };
       }
       const allowAnyStyleGambits = opts.allowGambitsAnyStyle !== false;
-      let margin = bookGambit ? (allowAnyStyleGambits ? Math.max(style.gambit, 180) : style.gambit) : 100;
+      let margin = bookGambit ? (allowAnyStyleGambits ? Math.max(style.gambit, 130) : style.gambit) : 85;
       let needsConsensus = bookGambit && !allowAnyStyleGambits && style.gambit < 120 && at !== 0;
       if (bookAlien && opts.alienGambits !== false) {
-        margin = Math.max(margin, 300);
+        margin = Math.max(margin, styleName === "Alien" ? 220 : 175);
         needsConsensus = false;
       }
       if (needsConsensus || Math.abs(topScore) >= MATE_BOUND || chosen.score < topScore - margin) {
